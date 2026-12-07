@@ -18,6 +18,8 @@ pub struct Options {
     /// Record extended attributes (on Linux also POSIX ACLs and capabilities).
     pub xattrs: bool,
     /// Do not descend into other filesystems (mount points are left out).
+    /// Kernel and automount filesystems (/proc, /sys and the like) are left
+    /// out even when this is false.
     pub one_file_system: bool,
     /// Paths left out, with everything below them.
     pub exclude: Vec<PathBuf>,
@@ -123,7 +125,9 @@ impl LocalSource {
         }
         let file_type = metadata.file_type();
         if file_type.is_dir() {
-            if self.options.one_file_system && device(&metadata) != self.device {
+            if device(&metadata) != self.device
+                && (self.options.one_file_system || virtual_fs(&path))
+            {
                 return None;
             }
             listed.kind = ListedKind::Dir;
@@ -136,7 +140,7 @@ impl LocalSource {
             } else if hint.is_some_and(|known| known.same_file(listed.stamp, size, listed.mtime)) {
                 Content::Unchanged
             } else {
-                match hash_file(&path, self.algo) {
+                match hash_file(&path, &metadata, self.algo) {
                     Ok(hash) => Content::Hash(hash),
                     Err(error) => Content::Error(os_code(&error)),
                 }
@@ -203,9 +207,124 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     String::from_utf8_lossy(bytes).into_owned().into()
 }
 
-fn hash_file(path: &Path, algo: HashAlgo) -> io::Result<Hash> {
+/// Open the regular file that `expected` describes, for reading.
+///
+/// The file may have been replaced since it was looked at: links are not
+/// followed, opening does not block (a FIFO put in its place), and the
+/// opened file must be the same regular file, or the error is ESTALE.
+/// Reading does not change its access time where the system allows it.
+#[cfg(unix)]
+fn open_regular(path: &Path, expected: &Metadata) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+    let open = |flags| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+    };
+    // O_NOATIME is refused (EPERM) on files of other users without
+    // CAP_FOWNER: after the first refusal it is no longer tried.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let opened = {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static REFUSED: AtomicBool = AtomicBool::new(false);
+        if REFUSED.load(Ordering::Relaxed) {
+            open(flags)
+        } else {
+            match open(flags | libc::O_NOATIME) {
+                Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                    REFUSED.store(true, Ordering::Relaxed);
+                    open(flags)
+                }
+                opened => opened,
+            }
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let opened = open(flags);
+    let file = opened?;
+    let found = file.metadata()?;
+    if !found.is_file() || found.dev() != expected.dev() || found.ino() != expected.ino() {
+        return Err(io::Error::from_raw_os_error(libc::ESTALE));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_regular(path: &Path, _: &Metadata) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Kernel and automount filesystems: listing them shows kernel state, not
+/// files, and reading some of their files blocks forever.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn virtual_fs(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const VIRTUAL: [u64; 19] = [
+        0x9fa0,      // proc
+        0x6265_6572, // sysfs
+        0x6462_6720, // debugfs
+        0x7472_6163, // tracefs
+        0x0027_e0eb, // cgroup
+        0x6367_7270, // cgroup2
+        0x7363_6673, // securityfs
+        0x6165_676c, // pstore
+        0xcafe_4a11, // bpf
+        0x6265_6570, // configfs
+        0xde5e_81e4, // efivarfs
+        0xf97c_ff8c, // selinuxfs
+        0x4341_5d53, // smackfs
+        0x4249_4e4d, // binfmt_misc
+        0x6573_5543, // fusectl
+        0x6e73_6673, // nsfs
+        0x1980_0202, // mqueue
+        0x0000_1cd1, // devpts
+        0x0000_0187, // autofs
+    ];
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: a NUL-terminated path and a buffer of the right type.
+    if unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: statfs succeeded, so it filled the buffer.
+    let kind = unsafe { stats.assume_init() }.f_type as u64 & 0xffff_ffff;
+    VIRTUAL.contains(&kind)
+}
+
+#[cfg(target_os = "macos")]
+fn virtual_fs(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: a NUL-terminated path and a buffer of the right type.
+    if unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: statfs succeeded, so it filled the buffer.
+    let stats = unsafe { stats.assume_init() };
+    let name: Vec<u8> = stats
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    matches!(&name[..], b"autofs" | b"fdesc")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn virtual_fs(_: &Path) -> bool {
+    false
+}
+
+fn hash_file(path: &Path, expected: &Metadata, algo: HashAlgo) -> io::Result<Hash> {
     const BUFFER: usize = 1 << 20;
-    let mut file = File::open(path)?;
+    let mut file = open_regular(path, expected)?;
     let mut buffer = vec![0u8; BUFFER];
     Ok(match algo {
         HashAlgo::Blake3 => {
@@ -377,4 +496,77 @@ fn special_kind(metadata: &Metadata) -> EntryKind {
 #[cfg(not(unix))]
 fn special_kind(_: &Metadata) -> EntryKind {
     EntryKind::Error { code: 0 }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A file looked at, then replaced before it is opened.
+    fn replaced(replace: impl FnOnce(&Path)) -> io::Error {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        fs::write(&path, b"data").unwrap();
+        let seen = fs::symlink_metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        replace(&path);
+        open_regular(&path, &seen).expect_err("must not open the replacement")
+    }
+
+    #[test]
+    fn same_file_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        fs::write(&path, b"data").unwrap();
+        let seen = fs::symlink_metadata(&path).unwrap();
+        assert!(open_regular(&path, &seen).is_ok());
+    }
+
+    #[test]
+    fn fifo_in_place_does_not_block() {
+        let error = replaced(|path| {
+            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        });
+        assert_eq!(error.raw_os_error(), Some(libc::ESTALE));
+    }
+
+    #[test]
+    fn link_in_place_is_not_followed() {
+        let error = replaced(|path| {
+            fs::write(path.with_extension("other"), b"secret").unwrap();
+            std::os::unix::fs::symlink(path.with_extension("other"), path).unwrap();
+        });
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn other_file_in_place_is_refused() {
+        let error = replaced(|path| fs::write(path, b"other").unwrap());
+        assert_eq!(error.raw_os_error(), Some(libc::ESTALE));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kernel_filesystems_are_left_out_across_filesystems() {
+        assert!(virtual_fs(Path::new("/proc")));
+        assert!(!virtual_fs(Path::new("/")));
+        let options = Options {
+            hash_content: false,
+            one_file_system: false,
+            ..Options::default()
+        };
+        let source = LocalSource::new(Path::new("/"), options, HashAlgo::Blake3).unwrap();
+        let names: Vec<Vec<u8>> = source
+            .list(b"", &Hints::default())
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|listed| listed.name.as_bytes().to_vec())
+            .collect();
+        assert!(!names.contains(&b"proc".to_vec()), "proc listed");
+        assert!(!names.contains(&b"sys".to_vec()), "sys listed");
+        assert!(names.contains(&b"usr".to_vec()) || names.contains(&b"etc".to_vec()));
+    }
 }

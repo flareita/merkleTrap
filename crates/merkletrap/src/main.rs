@@ -51,7 +51,11 @@ pub enum Command {
         #[arg(long, env = "MERKLETRAP_SSH", default_value = "ssh")]
         ssh: String,
         /// merkletrap on the remote host, with a prefix if needed
-        /// (like rsync --rsync-path), such as "sudo merkletrap".
+        /// (like rsync --rsync-path), such as "sudo merkletrap". For sudo,
+        /// allow only the agent, with its argument, in sudoers:
+        /// `monitor ALL=(root) NOPASSWD: /usr/local/bin/merkletrap agent`.
+        /// Never allow merkletrap with any arguments: its other commands
+        /// write files where they are told.
         #[arg(long, env = "MERKLETRAP_REMOTE_BIN", default_value = "merkletrap")]
         remote_bin: String,
     },

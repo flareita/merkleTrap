@@ -1229,6 +1229,7 @@ name = "mt-scan"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "libc",
  "mt-cas",
  "mt-core",
  "mt-engine",

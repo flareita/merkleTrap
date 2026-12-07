@@ -15,6 +15,7 @@ rayon = "1.12.0"
 thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 xattr = { version = "1.6", default-features = false }
 
 [lints]

@@ -390,6 +390,13 @@ u8 xattrs            0 none | 1 unchanged | 2 + bytes (encoded Blob XattrSet, §
 u8 content           0 not hashed | 1 unchanged | 2 + hash | 3 + varint OS error code
 ```
 
+The agent writes no file and reads only its stdin. Run as root through sudo,
+it should be the only command allowed: `NOPASSWD: /usr/local/bin/merkletrap agent`
+in sudoers, with the argument, never merkletrap with any arguments. Files are
+opened without following links or blocking, and must still be the regular file
+seen by lstat (ESTALE otherwise). Kernel and automount filesystems (proc, sysfs,
+debugfs, cgroup, autofs and the like) are never entered.
+
 "Unchanged" is allowed only where a hint matches: same inode and ctime for
 xattrs, and same size and mtime too for content. The local side checks it and
 stops the scan otherwise. An agent on a compromised host can still report a
