@@ -394,8 +394,16 @@ The agent writes no file and reads only its stdin. Run as root through sudo,
 it should be the only command allowed: `NOPASSWD: /usr/local/bin/merkletrap agent`
 in sudoers, with the argument, never merkletrap with any arguments. Files are
 opened without following links or blocking, and must still be the regular file
-seen by lstat (ESTALE otherwise). Kernel and automount filesystems (proc, sysfs,
-debugfs, cgroup, autofs and the like) are never entered.
+seen by lstat (ESTALE otherwise). Directories are opened below the root with
+no link in any component (openat2 RESOLVE_NO_SYMLINKS). Kernel and automount
+filesystems (proc, sysfs, debugfs, cgroup, autofs and the like) are never entered.
+
+On Linux the agent restricts itself before reading its request. Run as root it
+becomes user nobody with only CAP_DAC_READ_SEARCH (read every file and
+directory), in every capability set. Landlock then forbids writes, file
+creation, execution and, where the kernel supports it, TCP and signals outside.
+Without CAP_SYS_ADMIN the kernel does not list `trusted.*` extended attributes,
+so they are not recorded by a remote scan.
 
 "Unchanged" is allowed only where a hint matches: same inode and ctime for
 xattrs, and same size and mtime too for content. The local side checks it and

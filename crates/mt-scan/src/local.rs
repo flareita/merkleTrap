@@ -43,6 +43,10 @@ pub struct LocalSource {
     algo: HashAlgo,
     device: Option<u64>,
     started: i64,
+    /// The root, opened: directories below it are opened from it without
+    /// following links (Linux, through /proc/self/fd).
+    #[cfg(target_os = "linux")]
+    root_dir: Option<File>,
 }
 
 impl LocalSource {
@@ -65,7 +69,15 @@ impl LocalSource {
             .iter()
             .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
             .collect();
+        #[cfg(target_os = "linux")]
+        let root_dir = if Path::new("/proc/self/fd").is_dir() {
+            Some(open_dir(&root).map_err(io_error)?)
+        } else {
+            None
+        };
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            root_dir,
             device: device(&metadata),
             root,
             options,
@@ -87,11 +99,48 @@ impl LocalSource {
         }
     }
 
-    fn entry(&self, dir: &Path, name: OsString, hint: Option<&Known>) -> Option<Listed> {
-        let path = dir.join(&name);
-        if self.options.exclude.contains(&path) {
+    /// The directory `dir` below the root, and the path through which its
+    /// entries are reached. On Linux it is opened one component at a time,
+    /// none of them a link: a directory replaced by a link during the scan
+    /// fails instead of listing what the link points to.
+    fn open(&self, dir: &[u8]) -> io::Result<(PathBuf, Option<File>)> {
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &self.root_dir {
+            if dir.is_empty() {
+                return Ok((fd_path(root), None));
+            }
+            match open_beneath(root, dir) {
+                Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {}
+                opened => {
+                    let opened = opened?;
+                    return Ok((fd_path(&opened), Some(opened)));
+                }
+            }
+            // Kernels before 5.6: one component at a time.
+            let mut current: Option<File> = None;
+            for component in dir.split(|&b| b == b'/') {
+                let parent = current.as_ref().unwrap_or(root);
+                current = Some(open_dir(&fd_path(parent).join(path_from_bytes(component)))?);
+            }
+            let base = fd_path(current.as_ref().unwrap_or(root));
+            return Ok((base, current));
+        }
+        Ok((self.path(dir), None))
+    }
+
+    /// `dir` is the path of the directory, for exclusions, `base` the path
+    /// through which it is read.
+    fn entry(
+        &self,
+        dir: &Path,
+        base: &Path,
+        name: OsString,
+        hint: Option<&Known>,
+    ) -> Option<Listed> {
+        if self.options.exclude.contains(&dir.join(&name)) {
             return None;
         }
+        let path = base.join(&name);
         let name = Name::new(name.as_encoded_bytes()).ok()?;
         let mut listed = Listed {
             name,
@@ -175,7 +224,12 @@ impl Source for LocalSource {
 
     fn list(&self, dir: &[u8], hints: &Hints) -> Result<io::Result<Vec<Listed>>> {
         let path = self.path(dir);
-        let entries = match fs::read_dir(&path) {
+        // `_open` keeps the directory open while its entries are read.
+        let (base, _open) = match self.open(dir) {
+            Ok(opened) => opened,
+            Err(error) => return Ok(Err(error)),
+        };
+        let entries = match fs::read_dir(&base) {
             Ok(entries) => entries,
             Err(error) => return Ok(Err(error)),
         };
@@ -186,7 +240,7 @@ impl Source for LocalSource {
             .into_par_iter()
             .filter_map(|name| {
                 let hint = hints.get(name.as_encoded_bytes());
-                self.entry(&path, name, hint)
+                self.entry(&path, &base, name, hint)
             })
             .collect()))
     }
@@ -205,6 +259,51 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
 #[cfg(not(unix))]
 pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     String::from_utf8_lossy(bytes).into_owned().into()
+}
+
+#[cfg(target_os = "linux")]
+fn open_dir(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Open the directory `dir` below `root` in one call, refusing links in
+/// any of its components (openat2, Linux 5.6).
+#[cfg(target_os = "linux")]
+fn open_beneath(root: &File, dir: &[u8]) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let path =
+        std::ffi::CString::new(dir).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: open_how is plain integers.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    // SAFETY: a valid directory descriptor, a NUL-terminated path and an
+    // open_how of the size given.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            path.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor just opened and owned by nobody else.
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
+}
+
+/// A path that reaches the open directory itself, whatever its name now.
+#[cfg(target_os = "linux")]
+fn fd_path(dir: &File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
 }
 
 /// Open the regular file that `expected` describes, for reading.
@@ -291,6 +390,8 @@ fn virtual_fs(path: &Path) -> bool {
         return false;
     }
     // SAFETY: statfs succeeded, so it filled the buffer.
+    // f_type is i64, u64 or u32 depending on the libc and architecture.
+    #[allow(clippy::unnecessary_cast)]
     let kind = unsafe { stats.assume_init() }.f_type as u64 & 0xffff_ffff;
     VIRTUAL.contains(&kind)
 }
@@ -545,6 +646,31 @@ mod tests {
     fn other_file_in_place_is_refused() {
         let error = replaced(|path| fs::write(path, b"other").unwrap());
         assert_eq!(error.raw_os_error(), Some(libc::ESTALE));
+    }
+
+    /// A directory replaced by a link after its parent was listed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_replaced_by_link_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(data.join("a/b")).unwrap();
+        fs::create_dir_all(dir.path().join("secret/b")).unwrap();
+        fs::write(dir.path().join("secret/b/key"), b"k").unwrap();
+        let source = LocalSource::new(&data, Options::default(), HashAlgo::Blake3).unwrap();
+        assert!(source.list(b"a/b", &Hints::default()).unwrap().is_ok());
+
+        fs::remove_dir_all(data.join("a")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret"), data.join("a")).unwrap();
+        // ELOOP from openat2, ENOTDIR from openat with O_DIRECTORY.
+        for dir in [&b"a/b"[..], b"a"] {
+            let error = source.list(dir, &Hints::default()).unwrap().unwrap_err();
+            let code = error.raw_os_error();
+            assert!(
+                code == Some(libc::ELOOP) || code == Some(libc::ENOTDIR),
+                "{dir:?} {error}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

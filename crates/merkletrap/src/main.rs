@@ -1,6 +1,8 @@
 //! merkletrap command line.
 
 mod commands;
+#[cfg(target_os = "linux")]
+mod sandbox;
 mod show;
 
 use std::path::PathBuf;
@@ -187,6 +189,18 @@ pub struct PassphraseArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::Agent = cli.command {
+        // First, while the process has a single thread.
+        #[cfg(target_os = "linux")]
+        match sandbox::restrict() {
+            Ok(applied) if applied.landlock.is_none() => eprintln!(
+                "merkletrap agent: warning: no Landlock in this kernel, writes are not blocked"
+            ),
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("merkletrap agent: cannot restrict itself: {error}");
+                return ExitCode::from(2);
+            }
+        }
         // No store: the agent only reads the filesystem of its host.
         return match commands::agent() {
             Ok(()) => ExitCode::SUCCESS,

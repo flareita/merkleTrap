@@ -18,6 +18,9 @@ rpassword = "7.5"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 anyhow = "1.0.105"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+
 [lints]
 workspace = true
 
