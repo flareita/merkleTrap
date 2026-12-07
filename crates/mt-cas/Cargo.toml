@@ -1,0 +1,18 @@
+[package]
+name = "mt-cas"
+description = "Content-addressed store on the filesystem: packs, index, GC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+memmap2 = "0.9.12"
+mt-core.workspace = true
+thiserror = "2"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

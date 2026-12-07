@@ -1,0 +1,5 @@
+/target
+
+# Documentation is kept local, except the README
+*.md
+!README.md

@@ -1,0 +1,19 @@
+[package]
+name = "mt-core"
+description = "Hash, hashing domains, canonical node encoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = "1.8.9"
+sha3 = "0.10"
+thiserror = "2"
+
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest = "1.12.0"

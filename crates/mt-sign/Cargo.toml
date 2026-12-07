@@ -1,0 +1,13 @@
+[package]
+name = "mt-sign"
+description = "Post-quantum OpenPGP v6 signing and verification (rPGP, pqp-compatible)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pgp.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "merkletrap"
+description = "Filesystem integrity monitoring with Merkle trees and post-quantum signed roots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mt-cas.workspace = true
+mt-core.workspace = true
+mt-engine.workspace = true
+mt-scan.workspace = true
+mt-roots.workspace = true
+clap = { version = "4.6.10", features = ["derive", "env"] }
+anyhow = "1.0.105"
+
+[lints]
+workspace = true

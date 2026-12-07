@@ -1,0 +1,14 @@
+[package]
+name = "mt-roots"
+description = "Root registry: hash-chained append-only log and signed checkpoints"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mt-core.workspace = true
+mt-sign.workspace = true
+
+[lints]
+workspace = true
