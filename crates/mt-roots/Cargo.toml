@@ -1,14 +1,19 @@
 [package]
 name = "mt-roots"
-description = "Root registry: hash-chained append-only log and signed checkpoints"
+description = "Root registry: hash-chained records per target and signed checkpoints"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+mt-cas.workspace = true
 mt-core.workspace = true
 mt-sign.workspace = true
+thiserror = "2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -15,6 +15,7 @@ pub enum ObjectType {
     DirNode = 0x02,
     Blob = 0x03,
     ShadowLeaf = 0x10,
+    RootRecord = 0x20,
 }
 
 impl ObjectType {
@@ -24,6 +25,7 @@ impl ObjectType {
             0x02 => Ok(Self::DirNode),
             0x03 => Ok(Self::Blob),
             0x10 => Ok(Self::ShadowLeaf),
+            0x20 => Ok(Self::RootRecord),
             other => Err(Error::UnknownType(other)),
         }
     }
@@ -34,6 +36,7 @@ impl ObjectType {
             Self::DirNode => Domain::DirNode,
             Self::Blob => Domain::Blob,
             Self::ShadowLeaf => Domain::ShadowLeaf,
+            Self::RootRecord => Domain::RootRecord,
         }
     }
 }

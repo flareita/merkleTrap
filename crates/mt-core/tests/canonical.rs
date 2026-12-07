@@ -196,6 +196,55 @@ fn shadow() -> impl Strategy<Value = ShadowLeaf> {
         })
 }
 
+fn record() -> impl Strategy<Value = RootRecord> {
+    let text = || prop::collection::vec(prop::sample::select(vec!['a', '/', ':', 'é']), 0..12);
+    (
+        (
+            text(),
+            prop_oneof![Just(0u64), any::<u64>()],
+            hash(),
+            any::<i64>(),
+            hash(),
+        ),
+        (text(), any::<bool>(), any::<[bool; 3]>()),
+        prop::collection::vec(prop::collection::vec(any::<u8>(), 1..6), 0..4),
+    )
+        .prop_map(
+            |((target, seq, prev, time, tree), (host, full, flags), exclude)| {
+                let target: String = target.into_iter().collect();
+                RootRecord {
+                    target: if target.is_empty() {
+                        "t".into()
+                    } else {
+                        target
+                    },
+                    seq,
+                    prev: (seq > 0).then_some(prev),
+                    time,
+                    algo: if flags[0] {
+                        HashAlgo::Blake3
+                    } else {
+                        HashAlgo::Sha3_256
+                    },
+                    tree,
+                    host: host.into_iter().collect(),
+                    mode: if full {
+                        ScanMode::Full
+                    } else {
+                        ScanMode::Incremental
+                    },
+                    options: ScanOptions {
+                        content: flags[0],
+                        xattrs: flags[1],
+                        cross_fs: flags[2],
+                        exclude,
+                    }
+                    .normalized(),
+                }
+            },
+        )
+}
+
 fn mutations() -> impl Strategy<Value = Vec<Mutation>> {
     let one = prop_oneof![
         (any::<usize>(), any::<u8>()).prop_map(|(at, byte)| Mutation::Set(at, byte)),
@@ -260,12 +309,18 @@ proptest! {
     }
 
     #[test]
+    fn record_canonical(record in record(), mutations in mutations()) {
+        check_canonical(&record, &mutations);
+    }
+
+    #[test]
     fn decode_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
         let decoded = [
             DirLeaf::decode(&bytes).map(|o| o.encode()),
             DirNode::decode(&bytes).map(|o| o.encode()),
             Blob::decode(&bytes).map(|o| o.encode()),
             ShadowLeaf::decode(&bytes).map(|o| o.encode()),
+            RootRecord::decode(&bytes).map(|o| o.encode()),
         ];
         for encoded in decoded.into_iter().flatten() {
             prop_assert_eq!(encoded, bytes.clone());

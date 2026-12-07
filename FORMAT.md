@@ -57,8 +57,8 @@ File content uses the plain hash, without domain, so it matches `b3sum` and
 ## 3. Header
 
 ```
-u8 type      0x01 DirLeaf | 0x02 DirNode | 0x03 Blob | 0x10 ShadowLeaf
-             reserved: 0x11 ShadowNode, 0x20 RootRecord, 0x21 ChangeSet
+u8 type      0x01 DirLeaf | 0x02 DirNode | 0x03 Blob | 0x10 ShadowLeaf | 0x20 RootRecord
+             reserved: 0x11 ShadowNode
 u8 version   0x01
 ```
 
@@ -282,24 +282,67 @@ Without a ctime (Windows) files are always hashed.
 
 The shadow is a cache: deleting it costs a full read on the next scan. A
 writer of the store can forge it to hide a content change from incremental
-scans, `build --full` does not use it.
+scans, `scan --full` does not use it.
 
-## 12. Store cache
+## 12. RootRecord (`0x20`)
+
+The state of a target after one scan. Records of a target form a hash chain.
+
+```
+header
+bytes target         target name, UTF-8, 1..=4096 bytes, default "host:/path"
+varint seq           0 for the first record of the target
+hash prev            only if seq > 0, id of record seq - 1
+zvarint time         start of the scan, nanoseconds since the Unix epoch
+u8 algo              1 blake3 | 2 sha3-256, hash of the store
+hash tree            tree of the target
+bytes host           host that ran the scan, UTF-8, 0..=255 bytes
+u8 mode              0 full | 1 incremental (shadow used)
+u8 options           bit 0 content hashed, bit 1 xattrs, bit 2 cross filesystems
+varint count         excluded paths, ≤ 4096
+bytes exclude[count] raw canonical paths, 1..=4096 bytes, strictly increasing
+```
+
+Options are fixed by the first record of a target.
+
+A checkpoint is an OpenPGP v6 detached signature (RFC 9580) over the encoded
+record, type binary, by a post-quantum key (RFC 9980: ML-DSA-65+Ed25519 by
+default, ML-DSA-87+Ed448, SLH-DSA). Through `prev` it covers the whole chain
+before it. Any OpenPGP v6 implementation with RFC 9980 can check it, for
+example `pqp --verify record.sig record.bin`.
+
+## 13. Store files
+
+Besides `objects/`, all text files are line based, first line = format.
+
+`keys/public.asc`: the store key, armored. Every signature must match it.
+`verify --expect-key` checks its fingerprint against one known out of band.
+`keys/secret.asc`: optional, the armored secret key, passphrase protected.
+
+`targets/<id>/`, `<id>` = first 32 hex digits of the plain hash of
+`"merkletrap target\0" ‖ name`:
+
+```
+target                 merkletrap-target 1
+                       name <target name>
+head                   merkletrap-head 1
+                       record <hex id of the last record>
+                       seq <n>
+sigs/<seq>.sig         binary detached signature, seq as 20 decimal digits
+```
 
 `cache/` holds files that only speed things up and can be deleted at any time.
-
-`cache/scan-<hash>`, one per scanned directory, `<hash>` = plain hash of
-`"merkletrap last scan\0" ‖ canonical path`:
+`cache/shadow-<hash>`, `<hash>` = plain hash of `"merkletrap shadow\0" ‖ name`:
 
 ```
-merkletrap-scan 1
-path <canonical path, informative>
-tree <hex>
-shadow <hex>
-started <nanoseconds since the Unix epoch>
+merkletrap-shadow 1
+target <target name, informative>
+tree <hex>                tree the shadow describes
+shadow <hex>              root ShadowLeaf
 ```
 
-## 13. Later objects
+The shadow is used only if `tree` is the tree of the last record.
 
-ShadowNode (chunked shadow of very large directories), RootRecord and
-ChangeSet will be specified later.
+## 14. Later objects
+
+ShadowNode: chunked shadow of very large directories.

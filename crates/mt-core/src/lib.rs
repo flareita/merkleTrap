@@ -13,6 +13,7 @@ mod hash;
 mod meta;
 mod name;
 mod node;
+mod record;
 mod shadow;
 pub mod varint;
 
@@ -26,4 +27,5 @@ pub use hash::{ContentHasher, Domain, Hash, HashAlgo};
 pub use meta::Meta;
 pub use name::Name;
 pub use node::{Agg, ChildRef, DirLeaf, DirNode, FORMAT_VERSION, Object, ObjectType, peek_type};
+pub use record::{RootRecord, ScanMode, ScanOptions};
 pub use shadow::{ShadowLeaf, Stamp};

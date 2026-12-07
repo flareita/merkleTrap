@@ -1,0 +1,100 @@
+//! The command line, end to end: scan, history, sign, verify, tampering.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn merkletrap(store: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_merkletrap"))
+        .args(args)
+        .env("MERKLETRAP_STORE", store)
+        .env("MERKLETRAP_PASSPHRASE", "secret")
+        .env_remove("MERKLETRAP_KEY")
+        .output()
+        .unwrap()
+}
+
+fn ok(store: &Path, args: &[&str]) -> String {
+    let output = merkletrap(store, args);
+    assert!(
+        output.status.success(),
+        "{args:?}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn scan_sign_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let data = dir.path().join("data");
+    fs::create_dir_all(data.join("sub")).unwrap();
+    fs::write(data.join("a"), b"one").unwrap();
+    fs::write(data.join("sub/b"), b"two").unwrap();
+    let data_arg = data.to_str().unwrap();
+
+    ok(&store, &["init"]);
+    let key = ok(&store, &["key", "generate", "--uid", "test"]);
+    let fingerprint = key
+        .lines()
+        .find_map(|line| line.strip_prefix("fingerprint "))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    ok(&store, &["scan", data_arg, "--name", "t"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(data.join("a"), b"ONE").unwrap();
+    fs::remove_file(data.join("sub/b")).unwrap();
+    let scan = ok(&store, &["scan", data_arg, "--name", "t"]);
+    // a, sub/b, and sub itself (its mtime changes when b goes).
+    assert!(scan.contains("changes  3"), "{scan}");
+
+    // Options are fixed by the first scan.
+    assert!(
+        !merkletrap(&store, &["scan", data_arg, "--name", "t", "--no-content"])
+            .status
+            .success()
+    );
+
+    let changes = merkletrap(&store, &["changes", "t"]);
+    let changes = String::from_utf8_lossy(&changes.stdout);
+    assert!(changes.contains("M a  content:"), "{changes}");
+    assert!(changes.contains("D sub/b"), "{changes}");
+    let history = ok(&store, &["history", "t", "sub/b"]);
+    assert!(history.contains("removed"), "{history}");
+
+    ok(&store, &["sign"]);
+    let verified = ok(&store, &["verify", "--expect-key", &fingerprint]);
+    assert!(
+        verified.contains("t: ok, 2 records, signed up to record 1"),
+        "{verified}"
+    );
+
+    // The wrong expected key fails.
+    let wrong = "0".repeat(64);
+    assert!(
+        !merkletrap(&store, &["verify", "--expect-key", &wrong])
+            .status
+            .success()
+    );
+
+    // A changed signature fails.
+    let sigs = fs::read_dir(store.join("targets"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("sigs");
+    let sig = fs::read_dir(&sigs).unwrap().next().unwrap().unwrap().path();
+    let mut bytes = fs::read(&sig).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&sig, bytes).unwrap();
+    let output = merkletrap(&store, &["verify"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("FAILED"));
+}

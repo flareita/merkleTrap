@@ -324,6 +324,50 @@ fn shadow_leaf_matches_spec() {
     assert!(ShadowLeaf::new(hash_of(9), Vec::new(), vec![hash_of(1)]).is_err());
 }
 
+fn sample_record() -> RootRecord {
+    RootRecord {
+        target: "h:/e".into(),
+        seq: 1,
+        prev: Some(hash_of(5)),
+        time: -1,
+        algo: HashAlgo::Blake3,
+        tree: hash_of(6),
+        host: "h".into(),
+        mode: ScanMode::Incremental,
+        options: ScanOptions {
+            content: true,
+            xattrs: true,
+            cross_fs: false,
+            exclude: vec![b"/e/x".to_vec()],
+        },
+    }
+}
+
+#[test]
+fn root_record_matches_spec() {
+    let mut expected = vec![0x20, 0x01, 0x04];
+    expected.extend(b"h:/e");
+    expected.push(0x01); // seq
+    expected.extend([5u8; 32]);
+    expected.extend([0x01, 0x01]); // time -1, blake3
+    expected.extend([6u8; 32]);
+    expected.extend([0x01, b'h', 0x01, 0x03, 0x01, 0x04]); // host, incremental, flags, 1 exclude
+    expected.extend(b"/e/x");
+    let record = sample_record();
+    assert_eq!(record.encode(), expected);
+    assert_eq!(RootRecord::decode(&expected).unwrap(), record);
+
+    let first = RootRecord {
+        seq: 0,
+        prev: None,
+        ..sample_record()
+    };
+    assert_eq!(RootRecord::decode(&first.encode()).unwrap(), first);
+    let mut broken = sample_record();
+    broken.prev = None;
+    assert!(broken.validate().is_err());
+}
+
 /// Frozen ids: they change only if the format or the domains change.
 #[test]
 fn golden_ids() {
@@ -343,6 +387,10 @@ fn golden_ids() {
         (
             sample_blob().id(HashAlgo::Blake3),
             "6d0b82677e7dd7404659ecea201f0151c15776a40d94731a51463b28f3043c51",
+        ),
+        (
+            sample_record().id(HashAlgo::Blake3),
+            "3772482b477e0c16b0516d53d69b21bf0f91c902c29531c3d4401c160e53d32a",
         ),
         (
             sample_shadow().id(HashAlgo::Blake3),

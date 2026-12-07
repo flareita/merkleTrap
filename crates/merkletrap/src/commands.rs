@@ -1,0 +1,773 @@
+//! The commands.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use mt_cas::{Mode, Store};
+use mt_core::{Entry, EntryKind, Hash, HashAlgo, Object, RootRecord, ScanMode, ScanOptions};
+use mt_engine::{TreeReader, TreeWriter, diff};
+use mt_roots::{Head, Registry};
+use mt_sign::{PublicKey, SecretKey, Suite};
+
+use crate::show::{describe, field_changes, format_time, human_bytes, print_change};
+use crate::{CheckpointCommand, Cli, Command, KeyCommand, OptionArgs, PassphraseArgs};
+
+pub fn run(cli: Cli) -> Result<ExitCode> {
+    let path = cli
+        .store
+        .as_deref()
+        .context("no store: use --store DIR or set MERKLETRAP_STORE")?;
+    let open = |mode| Store::open(path, mode).with_context(|| format!("store {}", path.display()));
+    match cli.command {
+        Command::Init { hash } => {
+            let algo = HashAlgo::parse(&hash).expect("checked by clap");
+            Store::init(path, algo)?;
+            println!("initialized store {} ({})", path.display(), algo.name());
+        }
+        Command::Key(command) => key(&open(Mode::Write)?, command)?,
+        Command::Scan {
+            path: target,
+            name,
+            full,
+            options,
+        } => scan(&open(Mode::Write)?, path, &target, name, full, &options)?,
+        Command::Targets => targets(&open(Mode::Read)?)?,
+        Command::Log { target } => log(&open(Mode::Read)?, &target)?,
+        Command::Changes { target, seq } => return changes(&open(Mode::Read)?, &target, seq),
+        Command::History { target, path } => history(&open(Mode::Read)?, &target, &path)?,
+        Command::Sign {
+            targets,
+            key,
+            passphrase,
+        } => sign(&open(Mode::Write)?, &targets, key.as_deref(), &passphrase)?,
+        Command::Verify {
+            targets,
+            expect_key,
+        } => return verify(&open(Mode::Read)?, &targets, expect_key.as_deref()),
+        Command::Checkpoint(command) => checkpoint(path, command)?,
+        Command::Ls { tree, path: inside } => ls(&open(Mode::Read)?, &tree, inside.as_deref())?,
+        Command::Diff { old, new } => {
+            let store = open(Mode::Read)?;
+            let registry = Registry::new(&store);
+            let old = resolve_tree(&registry, &old)?;
+            let new = resolve_tree(&registry, &new)?;
+            let mut count = 0usize;
+            diff(&store, &old, &new, &mut |change| {
+                count += 1;
+                print_change(&change);
+            })?;
+            return Ok(if count == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            });
+        }
+        Command::Stats => {
+            let store = open(Mode::Read)?;
+            let stats = store.stats();
+            println!("hash     {}", store.algo().name());
+            println!("packs    {}", stats.packs);
+            println!("objects  {}", stats.objects);
+            println!("size     {}", human_bytes(stats.bytes));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn host_name() -> String {
+    gethostname::gethostname()
+        .to_string_lossy()
+        .chars()
+        .take(255)
+        .collect()
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).into()
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    String::from_utf8_lossy(bytes).into_owned().into()
+}
+
+/// A target given on the command line: its exact name, a path scanned on
+/// this host, or the path part of exactly one target.
+fn target_name(registry: &Registry<'_>, given: &str) -> Result<String> {
+    let names = registry.targets()?;
+    if names.iter().any(|name| name == given) {
+        return Ok(given.to_owned());
+    }
+    if let Ok(path) = std::fs::canonicalize(given) {
+        let local = format!("{}:{}", host_name(), path.display());
+        if names.contains(&local) {
+            return Ok(local);
+        }
+    }
+    let suffix = format!(":{given}");
+    let matching: Vec<&String> = names.iter().filter(|n| n.ends_with(&suffix)).collect();
+    match matching.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => bail!("no target {given} (see: merkletrap targets)"),
+        _ => bail!("{given} matches several targets, give the full name"),
+    }
+}
+
+/// The chain of a target, which must exist.
+fn chain(registry: &Registry<'_>, given: &str) -> Result<(String, Vec<Head>)> {
+    let name = target_name(registry, given)?;
+    let chain = registry.chain(&name)?;
+    if chain.is_empty() {
+        bail!("{name} has no records");
+    }
+    Ok((name, chain))
+}
+
+/// A tree given as a hash, TARGET (last record) or TARGET@SEQ.
+fn resolve_tree(registry: &Registry<'_>, given: &str) -> Result<Hash> {
+    if given.len() == 64
+        && let Ok(hash) = given.parse::<Hash>()
+    {
+        return Ok(hash);
+    }
+    let (target, seq) = match given.rsplit_once('@') {
+        Some((target, seq)) if seq.parse::<u64>().is_ok() => (target, seq.parse::<u64>().ok()),
+        _ => (given, None),
+    };
+    let (name, chain) = chain(registry, target)?;
+    let head = match seq {
+        None => chain.last(),
+        Some(seq) => chain.get(seq as usize),
+    };
+    Ok(head
+        .with_context(|| format!("{name} has no record {}", seq.unwrap_or_default()))?
+        .record
+        .tree)
+}
+
+fn count_changes(store: &Store, old: &Hash, new: &Hash) -> Result<u64> {
+    let mut count = 0;
+    if old != new {
+        diff(store, old, new, &mut |_| count += 1)?;
+    }
+    Ok(count)
+}
+
+fn read_passphrase(args: &PassphraseArgs, prompt: &str) -> Result<String> {
+    if let Some(file) = &args.passphrase_file {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("passphrase file {}", file.display()))?;
+        return Ok(text.lines().next().unwrap_or_default().to_owned());
+    }
+    if let Ok(passphrase) = std::env::var("MERKLETRAP_PASSPHRASE") {
+        return Ok(passphrase);
+    }
+    rpassword::prompt_password(prompt).context("reading the passphrase")
+}
+
+// ---------------------------------------------------------------- keys
+
+fn key(store: &Store, command: KeyCommand) -> Result<()> {
+    let registry = Registry::new(store);
+    match command {
+        KeyCommand::Generate {
+            uid,
+            suite,
+            secret_out,
+            replace,
+            passphrase,
+        } => {
+            if let Some(current) = registry.public_key()?
+                && !replace
+            {
+                bail!(
+                    "the store already has key {} (--replace to change it)",
+                    current.fingerprint()
+                );
+            }
+            let uid = uid.unwrap_or_else(|| format!("merkletrap {}", host_name()));
+            let suite = Suite::parse(&suite).expect("checked by clap");
+            let first = read_passphrase(&passphrase, "New passphrase: ")?;
+            if passphrase.passphrase_file.is_none()
+                && std::env::var_os("MERKLETRAP_PASSPHRASE").is_none()
+                && rpassword::prompt_password("Repeat passphrase: ")? != first
+            {
+                bail!("passphrases do not match");
+            }
+            if first.is_empty() {
+                eprintln!("merkletrap: warning: the secret key is not protected by a passphrase");
+            }
+            let secret =
+                SecretKey::generate(&uid, suite, (!first.is_empty()).then_some(first.as_str()))?;
+            let public = secret.public();
+            match &secret_out {
+                Some(file) => {
+                    write_new(file, secret.to_armored()?.as_bytes())?;
+                    registry.set_key(&public, None, replace)?;
+                    println!("secret key  {}", file.display());
+                }
+                None => registry.set_key(&public, Some(&secret), replace)?,
+            }
+            show_key(&public, secret_out.is_none());
+            println!("write the fingerprint down: verify --expect-key checks it");
+        }
+        KeyCommand::Import {
+            public,
+            secret,
+            replace,
+        } => {
+            let public = PublicKey::parse(&std::fs::read(&public)?)?;
+            let secret = match secret {
+                Some(file) => Some(SecretKey::parse(&std::fs::read(file)?)?),
+                None => None,
+            };
+            registry.set_key(&public, secret.as_ref(), replace)?;
+            show_key(&public, registry.secret_key()?.is_some());
+        }
+        KeyCommand::Show => match registry.public_key()? {
+            Some(public) => show_key(&public, registry.secret_key()?.is_some()),
+            None => println!("no key: merkletrap key generate"),
+        },
+    }
+    Ok(())
+}
+
+fn show_key(public: &PublicKey, secret_in_store: bool) {
+    println!("fingerprint {}", public.fingerprint());
+    println!("algorithm   {}", public.algorithm());
+    for uid in public.user_ids() {
+        println!("user id     {uid}");
+    }
+    println!(
+        "secret key  {}",
+        if secret_in_store {
+            "in the store"
+        } else {
+            "not in the store"
+        }
+    );
+}
+
+/// Create a file that must not exist yet, private to the user.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- scan
+
+/// Cache of the last scan of a target: its shadow tree.
+fn shadow_cache_name(store: &Store, target: &str) -> String {
+    let mut key = b"merkletrap shadow\0".to_vec();
+    key.extend_from_slice(target.as_bytes());
+    format!("cache/shadow-{}", store.algo().content(&key))
+}
+
+/// The shadow of the last scan, if it describes `tree`.
+fn cached_shadow(store: &Store, target: &str, tree: &Hash) -> Result<Option<Hash>> {
+    let Some(bytes) = store.read_file(&shadow_cache_name(store, target))? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    if lines.next() != Some("merkletrap-shadow 1") {
+        return Ok(None);
+    }
+    let (mut cached_tree, mut shadow) = (None, None);
+    for line in lines {
+        match line.split_once(' ') {
+            Some(("tree", hex)) => cached_tree = hex.parse::<Hash>().ok(),
+            Some(("shadow", hex)) => shadow = hex.parse::<Hash>().ok(),
+            _ => {}
+        }
+    }
+    Ok(shadow.filter(|shadow| cached_tree == Some(*tree) && store.contains(shadow)))
+}
+
+fn options_from_args(args: &OptionArgs) -> Result<ScanOptions> {
+    let mut exclude = Vec::new();
+    for path in &args.exclude {
+        let path = std::fs::canonicalize(path)
+            .with_context(|| format!("excluded path {}", path.display()))?;
+        exclude.push(path.into_os_string().into_encoded_bytes());
+    }
+    Ok(ScanOptions {
+        content: !args.no_content,
+        xattrs: !args.no_xattrs,
+        cross_fs: args.cross_fs,
+        exclude,
+    }
+    .normalized())
+}
+
+fn scan(
+    store: &Store,
+    store_path: &Path,
+    path: &Path,
+    name: Option<String>,
+    full: bool,
+    args: &OptionArgs,
+) -> Result<()> {
+    #[cfg(windows)]
+    eprintln!(
+        "merkletrap: warning: Windows is not supported yet: every file is read on every scan, \
+         ACLs and alternate data streams are not recorded"
+    );
+    let registry = Registry::new(store);
+    let root =
+        std::fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let host = host_name();
+    let name = name.unwrap_or_else(|| format!("{host}:{}", root.display()));
+    let head = registry.head(&name)?;
+
+    let given = options_from_args(args)?;
+    let options = match &head {
+        Some(head) if given != default_options() => {
+            if given != head.record.options {
+                bail!("the options of {name} are fixed by its first scan");
+            }
+            given
+        }
+        Some(head) => head.record.options.clone(),
+        None => given,
+    };
+
+    let shadow = match &head {
+        Some(head) if !full => cached_shadow(store, &name, &head.record.tree)?,
+        _ => None,
+    };
+    let base = head
+        .as_ref()
+        .zip(shadow)
+        .map(|(head, shadow)| mt_scan::Base {
+            tree: head.record.tree,
+            shadow,
+            started: head.record.time,
+        });
+
+    let mut exclude: Vec<PathBuf> = options.exclude.iter().map(|p| path_from_bytes(p)).collect();
+    exclude.push(store_path.to_path_buf());
+    let scan_options = mt_scan::Options {
+        hash_content: options.content,
+        xattrs: options.xattrs,
+        one_file_system: !options.cross_fs,
+        exclude,
+    };
+
+    let started = Instant::now();
+    let writer = TreeWriter::new(store)?;
+    let output = mt_scan::scan(&root, scan_options, &writer, base.as_ref())?;
+    let record = RootRecord {
+        target: name.clone(),
+        seq: head.as_ref().map_or(0, |head| head.record.seq + 1),
+        prev: head.as_ref().map(|head| head.hash),
+        time: output.started,
+        algo: store.algo(),
+        tree: output.tree.hash,
+        host,
+        mode: if base.is_some() {
+            ScanMode::Incremental
+        } else {
+            ScanMode::Full
+        },
+        options,
+    };
+    let record_hash = writer.put(&record)?;
+    let committed = writer.commit()?;
+    registry.advance(&record_hash)?;
+    let text = format!(
+        "merkletrap-shadow 1\ntarget {name}\ntree {}\nshadow {}\n",
+        output.tree.hash, output.shadow
+    );
+    store.write_file(&shadow_cache_name(store, &name), text.as_bytes())?;
+    let elapsed = started.elapsed();
+
+    let (tree, stats) = (&output.tree, &output.stats);
+    let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    println!("target   {name}");
+    println!("record   {} ({})", record.seq, record_hash);
+    println!("tree     {}", tree.hash);
+    println!(
+        "content  {} files, {} dirs, {}",
+        tree.agg.files,
+        tree.agg.dirs,
+        human_bytes(tree.agg.bytes)
+    );
+    match &head {
+        None => println!("changes  first scan"),
+        Some(head) => {
+            let changes = count_changes(store, &head.record.tree, &tree.hash)?;
+            if changes == 0 {
+                println!("changes  none");
+            } else {
+                println!("changes  {changes}, see: merkletrap changes {name}");
+            }
+        }
+    }
+    println!(
+        "hashed   {} files, {}",
+        count(&stats.hashed_files),
+        human_bytes(count(&stats.hashed_bytes))
+    );
+    if base.is_some() {
+        println!(
+            "reused   {} file hashes, {} unchanged dirs",
+            count(&stats.reused_files),
+            count(&stats.unchanged_dirs)
+        );
+    }
+    let errors = count(&stats.errors);
+    if errors > 0 {
+        println!("errors   {errors} entries recorded as unreadable");
+    }
+    println!(
+        "stored   {} new objects, {}",
+        committed.objects,
+        human_bytes(committed.bytes)
+    );
+    println!("time     {:.2}s", elapsed.as_secs_f64());
+    Ok(())
+}
+
+/// The options when none are given on the command line.
+fn default_options() -> ScanOptions {
+    ScanOptions {
+        content: true,
+        xattrs: true,
+        cross_fs: false,
+        exclude: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------- history
+
+fn targets(store: &Store) -> Result<()> {
+    let registry = Registry::new(store);
+    for name in registry.targets()? {
+        let head = registry.head(&name)?;
+        let signed = registry.signed_seqs(&name)?.last().copied();
+        match head {
+            Some(head) => println!(
+                "{name}  records {}  last {}  signed {}",
+                head.record.seq + 1,
+                format_time(head.record.time, false),
+                signed.map_or_else(|| "never".into(), |seq| format!("up to {seq}"))
+            ),
+            None => println!("{name}  no records"),
+        }
+    }
+    Ok(())
+}
+
+fn log(store: &Store, target: &str) -> Result<()> {
+    let registry = Registry::new(store);
+    let (_, chain) = chain(&registry, target)?;
+    let signed = registry.signed_seqs(&chain[0].record.target)?;
+    let mut previous: Option<&Head> = None;
+    for head in &chain {
+        let record = &head.record;
+        let changes = match previous {
+            None => "first scan".to_owned(),
+            Some(prev) => match count_changes(store, &prev.record.tree, &record.tree)? {
+                0 => "no changes".to_owned(),
+                n => format!("{n} changes"),
+            },
+        };
+        println!(
+            "{:>5}  {}  {}  {:<11}  {}{}",
+            record.seq,
+            format_time(record.time, false),
+            &record.tree.to_hex()[..16],
+            match record.mode {
+                ScanMode::Full => "full",
+                ScanMode::Incremental => "incremental",
+            },
+            changes,
+            if signed.contains(&record.seq) {
+                "  [signed]"
+            } else {
+                ""
+            }
+        );
+        previous = Some(head);
+    }
+    Ok(())
+}
+
+fn changes(store: &Store, target: &str, seq: Option<u64>) -> Result<ExitCode> {
+    let registry = Registry::new(store);
+    let (name, chain) = chain(&registry, target)?;
+    let seq = seq.unwrap_or(chain.len() as u64 - 1);
+    let head = chain
+        .get(seq as usize)
+        .with_context(|| format!("{name} has no record {seq}"))?;
+    println!(
+        "{name} record {seq}, scan of {}",
+        format_time(head.record.time, false)
+    );
+    let Some(prev) = seq.checked_sub(1).map(|s| &chain[s as usize]) else {
+        println!("first scan: nothing to compare with");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let mut count = 0usize;
+    diff(store, &prev.record.tree, &head.record.tree, &mut |change| {
+        count += 1;
+        print_change(&change);
+    })?;
+    if count == 0 {
+        println!("no changes since record {}", seq - 1);
+    }
+    Ok(if count == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn history(store: &Store, target: &str, path: &str) -> Result<()> {
+    let registry = Registry::new(store);
+    let (name, chain) = chain(&registry, target)?;
+    // An absolute path below the scanned directory is made relative to it.
+    let root = name.split_once(':').map_or("", |(_, root)| root);
+    let inside = match path.strip_prefix(root) {
+        Some(rest) if !root.is_empty() && (rest.is_empty() || rest.starts_with('/')) => rest,
+        _ => path,
+    };
+    let inside = inside.trim_matches('/');
+    let reader = TreeReader::new(store);
+    let mut previous: Option<Option<Entry>> = None;
+    let mut shown = 0;
+    for head in &chain {
+        let entry = if inside.is_empty() {
+            None
+        } else {
+            reader.lookup(&head.record.tree, inside.as_bytes())?
+        };
+        let when = format!(
+            "{:>5}  {}",
+            head.record.seq,
+            format_time(head.record.time, false)
+        );
+        match (&previous, &entry) {
+            (None, Some(entry)) => println!("{when}  present  {}", describe(entry)),
+            (None, None) => println!("{when}  absent"),
+            (Some(None), Some(entry)) => println!("{when}  added    {}", describe(entry)),
+            (Some(Some(_)), None) => println!("{when}  removed"),
+            (Some(Some(old)), Some(new)) if old != new => {
+                let fields = field_changes(old, new);
+                let fields = if fields.is_empty() {
+                    match (&old.kind, &new.kind) {
+                        (EntryKind::Dir { .. }, EntryKind::Dir { .. }) => {
+                            "content below changed".to_owned()
+                        }
+                        _ => "type changed".to_owned(),
+                    }
+                } else {
+                    fields.join(", ")
+                };
+                println!("{when}  modified {fields}");
+            }
+            _ => {
+                previous = Some(entry);
+                continue;
+            }
+        }
+        shown += 1;
+        previous = Some(entry);
+    }
+    if shown == 1 {
+        println!("no changes in {} records", chain.len());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- signatures
+
+fn all_or_given(registry: &Registry<'_>, given: &[String]) -> Result<Vec<String>> {
+    if given.is_empty() {
+        return Ok(registry.targets()?);
+    }
+    given.iter().map(|t| target_name(registry, t)).collect()
+}
+
+fn sign(
+    store: &Store,
+    targets: &[String],
+    key_file: Option<&Path>,
+    passphrase: &PassphraseArgs,
+) -> Result<()> {
+    let registry = Registry::new(store);
+    let public = registry
+        .public_key()?
+        .context("no key in the store: merkletrap key generate")?;
+    let secret = match key_file {
+        Some(file) => SecretKey::parse(&std::fs::read(file)?)?,
+        None => registry
+            .secret_key()?
+            .context("no secret key in the store: use --key FILE")?,
+    };
+    if secret.public().fingerprint() != public.fingerprint() {
+        bail!("the secret key is not the key of the store");
+    }
+
+    // What would be signed, before asking for the passphrase.
+    let mut work = Vec::new();
+    for name in all_or_given(&registry, targets)? {
+        let chain = registry.chain(&name)?;
+        let Some(head) = chain.last() else { continue };
+        let signed = registry.signed_seqs(&name)?;
+        if signed.contains(&head.record.seq) {
+            println!("{name}: record {} already signed", head.record.seq);
+            continue;
+        }
+        let last_signed = signed.last().and_then(|seq| chain.get(*seq as usize));
+        let since = match last_signed {
+            Some(prev) => format!(
+                "{} changes since signed record {}",
+                count_changes(store, &prev.record.tree, &head.record.tree)?,
+                prev.record.seq
+            ),
+            None => "first signature".to_owned(),
+        };
+        println!(
+            "{name}: record {} of {}, {since}",
+            head.record.seq,
+            format_time(head.record.time, false)
+        );
+        work.push((name, head.clone()));
+    }
+    if work.is_empty() {
+        return Ok(());
+    }
+    let passphrase = if secret.is_protected() {
+        Some(read_passphrase(
+            passphrase,
+            "Passphrase of the signing key: ",
+        )?)
+    } else {
+        None
+    };
+    for (name, head) in work {
+        let signature = secret.sign(passphrase.as_deref(), &head.record.encode())?;
+        registry.add_signature(&name, head.record.seq, &signature)?;
+        println!("{name}: signed record {}", head.record.seq);
+    }
+    println!("key {}", public.fingerprint());
+    Ok(())
+}
+
+fn verify(store: &Store, targets: &[String], expected: Option<&str>) -> Result<ExitCode> {
+    let registry = Registry::new(store);
+    let key = registry.public_key()?;
+    match &key {
+        Some(key) => println!("key {} ({})", key.fingerprint(), key.algorithm()),
+        None => println!("no key in the store"),
+    }
+    if expected.is_none() {
+        println!("warning: no --expect-key, the key above is trusted as found in the store");
+    }
+    let mut good = true;
+    for name in all_or_given(&registry, targets)? {
+        let report = registry.verify(&name, expected)?;
+        let signed = match report.last_signed() {
+            Some(seq) => format!(
+                "signed up to record {seq}, {} after it not signed",
+                report.unsigned()
+            ),
+            None => "never signed".to_owned(),
+        };
+        if report.problems.is_empty() {
+            println!("{name}: ok, {} records, {signed}", report.records);
+        } else {
+            good = false;
+            println!("{name}: FAILED, {} records, {signed}", report.records);
+            for problem in &report.problems {
+                println!("  {problem}");
+            }
+        }
+    }
+    Ok(if good {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn checkpoint(store_path: &Path, command: CheckpointCommand) -> Result<()> {
+    match command {
+        CheckpointCommand::Export { target, seq, dir } => {
+            let store = Store::open(store_path, Mode::Read)?;
+            let registry = Registry::new(&store);
+            let (name, chain) = chain(&registry, &target)?;
+            let seq = seq.unwrap_or(chain.len() as u64 - 1);
+            let head = chain
+                .get(seq as usize)
+                .with_context(|| format!("{name} has no record {seq}"))?;
+            std::fs::create_dir_all(&dir)?;
+            let record_file = dir.join(format!("record-{seq}.bin"));
+            std::fs::write(&record_file, head.record.encode())?;
+            println!("{}", record_file.display());
+            if let Some(signature) = registry.signature(&name, seq)? {
+                let file = dir.join(format!("record-{seq}.sig"));
+                std::fs::write(&file, signature)?;
+                println!("{}", file.display());
+            }
+            if let Some(key) = registry.public_key()? {
+                let file = dir.join("key.asc");
+                std::fs::write(&file, key.to_armored()?)?;
+                println!("{}", file.display());
+            }
+        }
+        CheckpointCommand::Import {
+            target,
+            seq,
+            signature,
+        } => {
+            let store = Store::open(store_path, Mode::Write)?;
+            let registry = Registry::new(&store);
+            let name = target_name(&registry, &target)?;
+            registry.add_signature(&name, seq, &std::fs::read(&signature)?)?;
+            println!("{name}: signature of record {seq} added");
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- trees
+
+fn ls(store: &Store, tree: &str, inside: Option<&str>) -> Result<()> {
+    let registry = Registry::new(store);
+    let tree = resolve_tree(&registry, tree)?;
+    let reader = TreeReader::new(store);
+    let dir = match inside.filter(|p| !p.trim_matches('/').is_empty()) {
+        None => tree,
+        Some(inside) => match reader.lookup(&tree, inside.as_bytes())? {
+            Some(Entry {
+                kind: EntryKind::Dir { tree },
+                ..
+            }) => tree,
+            Some(_) => bail!("{inside} is not a directory"),
+            None => bail!("{inside} not found"),
+        },
+    };
+    for entry in reader.entries(&dir)? {
+        println!("{}", describe(&entry));
+    }
+    Ok(())
+}

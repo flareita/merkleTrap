@@ -13,7 +13,16 @@ use crate::{Error, PackWriter, Result};
 const CONFIG: &str = "config";
 const LOCK: &str = "LOCK";
 const PACKS: &str = "objects/packs";
-const CACHE: &str = "cache";
+/// Top directories of the store files.
+const FILE_DIRS: [&str; 3] = ["cache", "targets", "keys"];
+
+fn valid_component(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+}
 const STORE_FORMAT: &str = "merkletrap-store 1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,10 +228,12 @@ impl Store {
         Ok(PackWriter::new(self, self.packs_dir()))
     }
 
-    /// A file of the cache: data that only speeds things up and can be
-    /// deleted at any time, such as the state of the last scan.
-    pub fn cache_read(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        let path = self.cache_path(name)?;
+    /// Small files of the store besides the objects, by `/`-separated path
+    /// under one of `cache/` (data that only speeds things up and can be
+    /// deleted at any time), `targets/` (registry heads and signatures) and
+    /// `keys/`. Components are lowercase ASCII letters, digits, `-` and `.`.
+    pub fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.file_path(path)?;
         match fs::read(&path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -230,26 +241,54 @@ impl Store {
         }
     }
 
-    /// Replace a cache file durably. Requires [`Mode::Write`].
-    pub fn cache_write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+    /// Replace a file durably. Requires [`Mode::Write`].
+    pub fn write_file(&self, path: &str, bytes: &[u8]) -> Result<()> {
         if self.mode != Mode::Write {
             return Err(Error::ReadOnly);
         }
-        let path = self.cache_path(name)?;
-        let dir = self.root.join(CACHE);
-        fs::create_dir_all(&dir).at(&dir)?;
+        let path = self.file_path(path)?;
+        let dir = path.parent().expect("file in a directory");
+        if !dir.exists() {
+            fs::create_dir_all(dir).at(dir)?;
+            sync_dir(dir.parent().expect("below the store"))?;
+        }
         write_durable(&path, bytes)
     }
 
-    fn cache_path(&self, name: &str) -> Result<PathBuf> {
-        let valid = !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !valid {
-            return Err(Error::Corrupt(format!("invalid cache name {name:?}")));
+    /// Names in a directory of [`Store::read_file`] paths, sorted.
+    pub fn list_files(&self, dir: &str) -> Result<Vec<String>> {
+        let path = self.file_path(dir)?;
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).at(&path),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let name = entry.at(&path)?.file_name();
+            if let Some(name) = name.to_str()
+                && valid_component(name)
+                && !name.ends_with(".tmp")
+            {
+                names.push(name.to_owned());
+            }
         }
-        Ok(self.root.join(CACHE).join(name))
+        names.sort();
+        Ok(names)
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    fn file_path(&self, path: &str) -> Result<PathBuf> {
+        let mut components = path.split('/');
+        let top = components.next().unwrap_or_default();
+        let valid = FILE_DIRS.contains(&top) && components.all(valid_component);
+        if !valid {
+            return Err(Error::Corrupt(format!("invalid store file path {path:?}")));
+        }
+        Ok(self.root.join(path))
     }
 
     pub fn stats(&self) -> StoreStats {
