@@ -1,10 +1,12 @@
 //! Filesystem scanner.
 //!
-//! Portable `std::fs` backend. With a [`Base`] (the tree and shadow of the
-//! previous scan) the scan is incremental:
-//! * a regular file is hashed again only if its inode, ctime, size or mtime
-//!   changed, or if its ctime was too close to the previous scan to be
-//!   trusted;
+//! A [`Source`] lists directories: [`LocalSource`] reads this host,
+//! [`RemoteSource`] talks to `merkletrap agent` on another host over ssh.
+//! The scan builds trees from the listings. With a [`Base`] (the tree and
+//! shadow of the previous scan) it is incremental:
+//! * the source is told what the previous scan saw of every entry whose
+//!   ctime is old enough to be trusted, and reports the files whose inode,
+//!   ctime, size and mtime did not change as unchanged, without reading them;
 //! * extended attributes are read again only if the inode or ctime changed;
 //! * a directory whose entries are all unchanged keeps its tree hash, and a
 //!   changed one is updated from its edits, reusing the unchanged parts of
@@ -13,16 +15,24 @@
 //! Every entry is still listed and stat-ed: without a change journal there
 //! is no other way to see what changed.
 
-use std::ffi::OsString;
-use std::fs::{self, File, Metadata};
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+mod local;
+mod remote;
+mod source;
+mod wire;
+
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use mt_core::{Blob, Entry, EntryKind, Hash, HashAlgo, Meta, Name, ShadowLeaf, Stamp, XattrSet};
+use mt_core::{Blob, Entry, EntryKind, Hash, Name, ShadowLeaf, Stamp};
 use mt_engine::{Child, DirRef, TreeReader, TreeWriter, apply_dir};
 use rayon::prelude::*;
+
+pub use local::{LocalSource, Options};
+pub use remote::{AGENT_PROTOCOL, RemoteSource, Request, serve_agent};
+pub use source::{Content, Hints, Known, Listed, ListedKind, Source, Xattrs};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -34,32 +44,16 @@ pub enum Error {
     Engine(#[from] mt_engine::Error),
     #[error(transparent)]
     Store(#[from] mt_cas::Error),
+    #[error(transparent)]
+    Format(#[from] mt_core::Error),
+    /// The source broke the rules: a remote agent that misbehaves, or a bug.
+    #[error("source: {0}")]
+    Source(String),
+    #[error("agent: {0}")]
+    Agent(String),
 }
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
-
-#[derive(Clone, Debug)]
-pub struct Options {
-    /// Hash the content of regular files.
-    pub hash_content: bool,
-    /// Record extended attributes (on Linux also POSIX ACLs and capabilities).
-    pub xattrs: bool,
-    /// Do not descend into other filesystems (mount points are left out).
-    pub one_file_system: bool,
-    /// Paths left out, with everything below them.
-    pub exclude: Vec<PathBuf>,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            hash_content: true,
-            xattrs: true,
-            one_file_system: true,
-            exclude: Vec::new(),
-        }
-    }
-}
 
 /// The previous scan of the same directory.
 #[derive(Clone, Copy, Debug)]
@@ -87,7 +81,7 @@ pub struct Output {
     pub tree: DirRef,
     /// Root of the shadow tree, the base of the next scan.
     pub shadow: Hash,
-    /// When this scan started, nanoseconds since the Unix epoch.
+    /// When this scan started, by the clock of the scanned host.
     pub started: i64,
     pub stats: Stats,
 }
@@ -96,12 +90,92 @@ pub struct Output {
 /// change made in the same clock tick (or on a filesystem with coarse times).
 const SETTLE_NANOS: i64 = 2_000_000_000;
 
-struct Scan<'w, 's> {
+pub(crate) fn now_nanos() -> i64 {
+    match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    }
+}
+
+/// Scan the tree of `source`, starting from `base` if given. Objects go to
+/// `writer`; nothing is visible in the store until the writer is committed.
+pub fn scan(source: &dyn Source, writer: &TreeWriter<'_>, base: Option<&Base>) -> Result<Output> {
+    let scan = Scan {
+        source,
+        writer,
+        reader: TreeReader::new(writer.store()),
+        settled_before: base.map(|base| base.started.saturating_sub(SETTLE_NANOS)),
+        stats: Stats::default(),
+    };
+    let old = base.map(|base| OldDir {
+        tree: base.tree,
+        shadow: Some(base.shadow),
+    });
+    let (tree, shadow) = scan.dir(b"", old)?.map_err(|source| Error::Io {
+        path: PathBuf::from("/"),
+        source,
+    })?;
+    Ok(Output {
+        tree,
+        shadow,
+        started: source.started(),
+        stats: scan.stats,
+    })
+}
+
+/// Scan a directory of this host.
+pub fn scan_path(
+    root: &std::path::Path,
+    options: Options,
+    writer: &TreeWriter<'_>,
+    base: Option<&Base>,
+) -> Result<Output> {
+    let source = LocalSource::new(root, options, writer.algo())?;
+    scan(&source, writer, base)
+}
+
+/// What the previous scan knew of every entry below `base`, by directory
+/// path relative to the root, for a source that needs it all up front.
+pub fn hints(writer: &TreeWriter<'_>, base: &Base) -> Result<Vec<(Vec<u8>, Hints)>> {
+    let scan = Scan {
+        source: &NoSource,
+        writer,
+        reader: TreeReader::new(writer.store()),
+        settled_before: Some(base.started.saturating_sub(SETTLE_NANOS)),
+        stats: Stats::default(),
+    };
+    let root = OldDir {
+        tree: base.tree,
+        shadow: Some(base.shadow),
+    };
+    scan.collect_hints(Vec::new(), root)
+}
+
+struct NoSource;
+
+impl Source for NoSource {
+    fn started(&self) -> i64 {
+        0
+    }
+
+    fn list(&self, _: &[u8], _: &Hints) -> Result<io::Result<Vec<Listed>>> {
+        Err(Error::Source("no source".into()))
+    }
+}
+
+fn join(dir: &[u8], name: &Name) -> Vec<u8> {
+    let mut path = dir.to_vec();
+    if !path.is_empty() {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name.as_bytes());
+    path
+}
+
+struct Scan<'a, 'w, 's> {
+    source: &'a dyn Source,
     writer: &'w TreeWriter<'s>,
     reader: TreeReader<'s>,
-    algo: HashAlgo,
-    options: Options,
-    device: Option<u64>,
     /// Stamps with a ctime before this are trusted.
     settled_before: Option<i64>,
     stats: Stats,
@@ -129,97 +203,37 @@ struct Scanned {
     shadow: Option<Hash>,
 }
 
-fn now_nanos() -> i64 {
-    match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(elapsed) => i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX),
-        Err(_) => 0,
-    }
-}
+type OldShadow = Option<(Hash, ShadowLeaf)>;
 
-/// Build the tree of the directory `root`, starting from `base` if given.
-/// Objects go to `writer`; nothing is visible in the store until the writer
-/// is committed.
-pub fn scan(
-    root: &Path,
-    options: Options,
-    writer: &TreeWriter<'_>,
-    base: Option<&Base>,
-) -> Result<Output> {
-    let started = now_nanos();
-    let io_error = |source| Error::Io {
-        path: root.to_path_buf(),
-        source,
-    };
-    // Canonical, so that excluded paths compare equal.
-    let root = &fs::canonicalize(root).map_err(io_error)?;
-    let metadata = fs::metadata(root).map_err(io_error)?;
-    if !metadata.is_dir() {
-        return Err(Error::NotADirectory(root.to_path_buf()));
-    }
-    let mut options = options;
-    options.exclude = options
-        .exclude
-        .iter()
-        .map(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
-        .collect();
-    let scan = Scan {
-        writer,
-        reader: TreeReader::new(writer.store()),
-        algo: writer.algo(),
-        device: device(&metadata),
-        options,
-        settled_before: base.map(|base| base.started.saturating_sub(SETTLE_NANOS)),
-        stats: Stats::default(),
-    };
-    let old = base.map(|base| OldDir {
-        tree: base.tree,
-        shadow: Some(base.shadow),
-    });
-    let (tree, shadow) = scan.dir(root, old).map_err(|source| Error::Io {
-        path: root.to_path_buf(),
-        source,
-    })??;
-    Ok(Output {
-        tree,
-        shadow,
-        started,
-        stats: scan.stats,
-    })
-}
-
-impl Scan<'_, '_> {
-    /// Outer error: the directory cannot be listed. Inner: the store failed.
-    fn dir(&self, path: &Path, old: Option<OldDir>) -> io::Result<Result<(DirRef, Hash)>> {
-        let names: Vec<OsString> = fs::read_dir(path)?
-            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
-            .collect();
-        Ok(self.dir_entries(path, names, old))
-    }
-
-    fn dir_entries(
-        &self,
-        path: &Path,
-        names: Vec<OsString>,
-        old: Option<OldDir>,
-    ) -> Result<(DirRef, Hash)> {
+impl Scan<'_, '_, '_> {
+    /// Outer error: the store failed. Inner: the directory cannot be listed.
+    fn dir(&self, path: &[u8], old: Option<OldDir>) -> Result<io::Result<(DirRef, Hash)>> {
         let (olds, old_shadow) = match old {
             Some(old) => self.old_entries(old)?,
             None => (Vec::new(), None),
         };
-        let mut scanned = names
+        let hints = self.hints(&olds);
+        let listing = match self.source.list(path, &hints)? {
+            Ok(listing) => listing,
+            Err(error) => return Ok(Err(error)),
+        };
+        let mut scanned = listing
             .into_par_iter()
-            .map(|name| {
+            .map(|listed| {
                 let old = olds
-                    .binary_search_by(|old| old.entry.name.as_bytes().cmp(name.as_encoded_bytes()))
+                    .binary_search_by(|old| old.entry.name.cmp(&listed.name))
                     .ok()
                     .map(|i| &olds[i]);
-                self.child(path, name, old)
+                self.child(path, listed, old)
             })
-            .collect::<Result<Vec<Option<Scanned>>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<Scanned>>>()?;
         scanned.sort_unstable_by(|a, b| a.child.entry.name.cmp(&b.child.entry.name));
+        if scanned
+            .windows(2)
+            .any(|pair| pair[0].child.entry.name == pair[1].child.entry.name)
+        {
+            return Err(Error::Source("duplicate name in a listing".into()));
+        }
 
         let mut stamps = Vec::with_capacity(scanned.len());
         let mut sub_shadows = Vec::new();
@@ -248,19 +262,17 @@ impl Scan<'_, '_> {
             }
         };
 
-        let shadow =
-            ShadowLeaf::new(tree.hash, stamps, sub_shadows).map_err(mt_engine::Error::from)?;
+        let shadow = ShadowLeaf::new(tree.hash, stamps, sub_shadows)?;
         let shadow = match old_shadow {
             Some((hash, old)) if old == shadow => hash,
             _ => self.writer.put(&shadow)?,
         };
-        Ok((tree, shadow))
+        Ok(Ok((tree, shadow)))
     }
 
     /// The entries of the old tree with what the old shadow recorded of
     /// them. A shadow that does not match the tree is ignored.
-    #[allow(clippy::type_complexity)]
-    fn old_entries(&self, old: OldDir) -> Result<(Vec<OldEntry>, Option<(Hash, ShadowLeaf)>)> {
+    fn old_entries(&self, old: OldDir) -> Result<(Vec<OldEntry>, OldShadow)> {
         let entries = self.reader.entries(&old.tree)?;
         let dirs = entries
             .iter()
@@ -303,184 +315,182 @@ impl Scan<'_, '_> {
         Ok((olds, shadow))
     }
 
-    /// The stamp is unchanged and old enough to be trusted.
-    fn stable(&self, old: Option<&OldEntry>, stamp: Stamp) -> bool {
-        let settled = stamp
-            .ctime
-            .zip(self.settled_before)
-            .is_some_and(|(ctime, before)| ctime < before);
-        settled && old.is_some_and(|old| old.stamp == Some(stamp))
+    /// Hints of `old` and every directory below it, in parallel.
+    fn collect_hints(&self, path: Vec<u8>, old: OldDir) -> Result<Vec<(Vec<u8>, Hints)>> {
+        let (olds, _) = self.old_entries(old)?;
+        let hints = self.hints(&olds);
+        let below = olds
+            .par_iter()
+            .filter_map(|old| match (&old.entry.kind, old.shadow) {
+                (EntryKind::Dir { tree }, Some(shadow)) => Some((
+                    join(&path, &old.entry.name),
+                    OldDir {
+                        tree: *tree,
+                        shadow: Some(shadow),
+                    },
+                )),
+                _ => None,
+            })
+            .map(|(path, old)| self.collect_hints(path, old))
+            .collect::<Result<Vec<_>>>()?;
+        let mut out: Vec<(Vec<u8>, Hints)> = below.into_iter().flatten().collect();
+        if !hints.is_empty() {
+            out.push((path, hints));
+        }
+        Ok(out)
     }
 
-    fn child(
-        &self,
-        parent: &Path,
-        name: OsString,
-        old: Option<&OldEntry>,
-    ) -> Result<Option<Scanned>> {
-        let path = parent.join(&name);
-        if self.options.exclude.contains(&path) {
-            return Ok(None);
-        }
-        let Ok(name) = Name::new(name.as_encoded_bytes()) else {
-            return Ok(None);
-        };
-        self.stats.entries.fetch_add(1, Ordering::Relaxed);
-        let error = |child: Child| {
-            Ok(Some(Scanned {
-                child,
-                stamp: Stamp::default(),
-                shadow: None,
-            }))
-        };
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(e) => return error(self.error_entry(name, None, &e)),
-        };
-        let stamp = stamp(&metadata);
-        let stable = self.stable(old, stamp);
-        let mut entry = Entry {
-            name,
-            kind: EntryKind::Fifo,
-            meta: meta(&metadata),
-            size: None,
-            mtime: mtime(&metadata),
-        };
-        if self.options.xattrs {
-            entry.meta.xattrs = match old {
-                Some(old) if stable => old.entry.meta.xattrs,
-                _ => self.xattrs(&path)?,
+    /// The old stamp of an entry, if it is old enough to be trusted.
+    fn settled(&self, old: &OldEntry) -> Option<(u64, i64)> {
+        let stamp = old.stamp?;
+        let ctime = stamp.ctime?;
+        (ctime < self.settled_before?).then_some((stamp.ino, ctime))
+    }
+
+    fn hints(&self, olds: &[OldEntry]) -> Hints {
+        let mut hints = HashMap::new();
+        for old in olds {
+            let Some((ino, ctime)) = self.settled(old) else {
+                continue;
             };
+            let file = matches!(old.entry.kind, EntryKind::File { content: Some(_) });
+            hints.insert(
+                old.entry.name.as_bytes().to_vec(),
+                Known {
+                    ino,
+                    ctime,
+                    size: old.entry.size.filter(|_| file),
+                    mtime: old.entry.mtime.filter(|_| file),
+                },
+            );
         }
+        hints
+    }
+
+    /// The hint given for `old`, which a source answer of "unchanged" must match.
+    fn known(&self, old: Option<&OldEntry>) -> Option<Known> {
+        let old = old?;
+        let hints = self.hints(std::slice::from_ref(old));
+        hints.into_values().next()
+    }
+
+    fn child(&self, dir: &[u8], listed: Listed, old: Option<&OldEntry>) -> Result<Scanned> {
+        self.stats.entries.fetch_add(1, Ordering::Relaxed);
+        let stamp = listed.stamp;
+        let known = self.known(old);
+        let mut entry = Entry {
+            name: listed.name,
+            kind: EntryKind::Fifo,
+            meta: listed.meta,
+            size: None,
+            mtime: listed.mtime,
+        };
+        entry.meta.xattrs = match listed.xattrs {
+            Xattrs::None => None,
+            Xattrs::Set(set) => Some(self.writer.put(&Blob::Xattrs(set))?),
+            Xattrs::Unchanged => match (known, old) {
+                (Some(known), Some(old)) if known.same_stamp(stamp) => old.entry.meta.xattrs,
+                _ => {
+                    return Err(Error::Source(format!(
+                        "{}: xattrs reported unchanged without a matching stamp",
+                        entry.name
+                    )));
+                }
+            },
+        };
         let scanned = |child| {
-            Ok(Some(Scanned {
+            Ok(Scanned {
                 child,
                 stamp,
                 shadow: None,
-            }))
+            })
         };
-        let file_type = metadata.file_type();
-        if file_type.is_dir() {
-            if self.options.one_file_system && device(&metadata) != self.device {
-                return Ok(None);
+        entry.kind = match listed.kind {
+            ListedKind::Error { code } => {
+                return scanned(self.error(entry, code));
             }
-            let old_dir = old.and_then(|old| match old.entry.kind {
-                EntryKind::Dir { tree } => Some(OldDir {
-                    tree,
-                    shadow: old.shadow,
-                }),
-                _ => None,
-            });
-            return match self.dir(&path, old_dir) {
-                Ok(result) => {
-                    let (tree, shadow) = result?;
-                    entry.kind = EntryKind::Dir { tree: tree.hash };
-                    Ok(Some(Scanned {
-                        child: Child::dir(entry, tree.agg),
-                        stamp,
-                        shadow: Some(shadow),
-                    }))
-                }
-                Err(e) => scanned(self.error_entry(entry.name, Some(entry.meta), &e)),
-            };
-        }
-        if file_type.is_file() {
-            entry.size = Some(metadata.len().min(u64::MAX - 1));
-            let reusable = old.and_then(|old| match old.entry.kind {
-                EntryKind::File {
-                    content: Some(hash),
-                } if stable && old.entry.size == entry.size && old.entry.mtime == entry.mtime => {
-                    Some(hash)
-                }
-                _ => None,
-            });
-            let content = if !self.options.hash_content {
-                None
-            } else if let Some(hash) = reusable {
-                self.stats.reused_files.fetch_add(1, Ordering::Relaxed);
-                Some(hash)
-            } else {
-                match self.hash_file(&path) {
-                    Ok(hash) => Some(hash),
-                    Err(e) => return scanned(self.error_entry(entry.name, Some(entry.meta), &e)),
-                }
-            };
-            entry.kind = EntryKind::File { content };
-        } else if file_type.is_symlink() {
-            match fs::read_link(&path) {
-                Ok(target) if !target.as_os_str().is_empty() => {
-                    entry.kind = EntryKind::Symlink {
-                        target: target.into_os_string().into_encoded_bytes(),
-                    };
-                }
-                Ok(_) => entry.kind = EntryKind::Error { code: 0 },
-                Err(e) => return scanned(self.error_entry(entry.name, Some(entry.meta), &e)),
+            ListedKind::Dir => {
+                let old_dir = old.and_then(|old| match old.entry.kind {
+                    EntryKind::Dir { tree } => Some(OldDir {
+                        tree,
+                        shadow: old.shadow,
+                    }),
+                    _ => None,
+                });
+                return match self.dir(&join(dir, &entry.name), old_dir)? {
+                    Ok((tree, shadow)) => {
+                        entry.kind = EntryKind::Dir { tree: tree.hash };
+                        Ok(Scanned {
+                            child: Child::dir(entry, tree.agg),
+                            stamp,
+                            shadow: Some(shadow),
+                        })
+                    }
+                    Err(error) => scanned(self.error(entry, local::os_code(&error))),
+                };
             }
-        } else {
-            entry.kind = special_kind(&metadata);
+            ListedKind::File => {
+                let size = listed
+                    .size
+                    .filter(|size| *size != u64::MAX)
+                    .ok_or_else(|| Error::Source(format!("{}: file without size", entry.name)))?;
+                entry.size = Some(size);
+                let content = match listed.content {
+                    Content::NotHashed => None,
+                    Content::Hash(hash) => {
+                        self.stats.hashed_files.fetch_add(1, Ordering::Relaxed);
+                        self.stats.hashed_bytes.fetch_add(size, Ordering::Relaxed);
+                        Some(hash)
+                    }
+                    Content::Error(code) => {
+                        entry.size = None;
+                        return scanned(self.error(entry, code));
+                    }
+                    Content::Unchanged => match (known, old.map(|old| &old.entry.kind)) {
+                        (
+                            Some(known),
+                            Some(EntryKind::File {
+                                content: Some(hash),
+                            }),
+                        ) if known.same_file(stamp, size, entry.mtime) => {
+                            self.stats.reused_files.fetch_add(1, Ordering::Relaxed);
+                            Some(*hash)
+                        }
+                        _ => {
+                            return Err(Error::Source(format!(
+                                "{}: content reported unchanged without a matching stamp",
+                                entry.name
+                            )));
+                        }
+                    },
+                };
+                EntryKind::File { content }
+            }
+            ListedKind::Symlink { target } => EntryKind::Symlink { target },
+            ListedKind::BlockDev { rdev } => EntryKind::BlockDev { rdev },
+            ListedKind::CharDev { rdev } => EntryKind::CharDev { rdev },
+            ListedKind::Fifo => EntryKind::Fifo,
+            ListedKind::Socket => EntryKind::Socket,
+        };
+        if !matches!(entry.kind, EntryKind::File { .. })
+            && !matches!(listed.content, Content::NotHashed)
+        {
+            return Err(Error::Source(format!(
+                "{}: content for a non-file",
+                entry.name
+            )));
         }
         scanned(Child::file(entry))
     }
 
-    /// The extended attributes of `path`, stored as a blob.
-    fn xattrs(&self, path: &Path) -> Result<Option<Hash>> {
-        match read_xattrs(path, self.algo) {
-            Some(set) => Ok(Some(self.writer.put(&Blob::Xattrs(set))?)),
-            None => Ok(None),
-        }
-    }
-
-    fn error_entry(&self, name: Name, meta: Option<Meta>, error: &io::Error) -> Child {
+    fn error(&self, entry: Entry, code: u32) -> Child {
         self.stats.errors.fetch_add(1, Ordering::Relaxed);
         Child::file(Entry {
-            name,
-            kind: EntryKind::Error {
-                code: error.raw_os_error().map_or(0, |code| code as u32),
-            },
-            meta: meta.unwrap_or_default(),
+            kind: EntryKind::Error { code },
             size: None,
             mtime: None,
+            ..entry
         })
-    }
-
-    fn hash_file(&self, path: &Path) -> io::Result<Hash> {
-        const BUFFER: usize = 1 << 20;
-        let mut file = File::open(path)?;
-        let mut buffer = vec![0u8; BUFFER];
-        let mut total = 0u64;
-        let hash = match self.algo {
-            HashAlgo::Blake3 => {
-                let mut hasher = blake3::Hasher::new();
-                loop {
-                    let read = read_full(&mut file, &mut buffer)?;
-                    if read == 0 {
-                        break;
-                    }
-                    total += read as u64;
-                    if read >= 128 << 10 {
-                        hasher.update_rayon(&buffer[..read]);
-                    } else {
-                        hasher.update(&buffer[..read]);
-                    }
-                }
-                Hash(*hasher.finalize().as_bytes())
-            }
-            algo => {
-                let mut hasher = algo.content_hasher();
-                loop {
-                    let read = read_full(&mut file, &mut buffer)?;
-                    if read == 0 {
-                        break;
-                    }
-                    total += read as u64;
-                    hasher.update(&buffer[..read]);
-                }
-                hasher.finalize()
-            }
-        };
-        self.stats.hashed_files.fetch_add(1, Ordering::Relaxed);
-        self.stats.hashed_bytes.fetch_add(total, Ordering::Relaxed);
-        Ok(hash)
     }
 }
 
@@ -499,146 +509,4 @@ fn edits(olds: &[OldEntry], children: &[Child]) -> Vec<(Name, Option<Child>)> {
     }
     edits.extend(olds.map(|old| (old.entry.name.clone(), None)));
     edits
-}
-
-#[cfg(unix)]
-fn read_xattrs(path: &Path, algo: HashAlgo) -> Option<XattrSet> {
-    use mt_core::{MAX_INLINE_XATTR, MAX_XATTR_NAME, Xattr, XattrValue};
-    use std::os::unix::ffi::OsStringExt;
-    let names = xattr::list(path).ok()?;
-    let mut items = Vec::new();
-    for name in names {
-        let Ok(Some(value)) = xattr::get(path, &name) else {
-            continue;
-        };
-        let name = name.into_vec();
-        if name.is_empty() || name.len() > MAX_XATTR_NAME || name.contains(&0) {
-            continue;
-        }
-        let value = if value.len() <= MAX_INLINE_XATTR {
-            XattrValue::Inline(value)
-        } else {
-            XattrValue::Hashed {
-                len: value.len() as u64,
-                hash: algo.content(&value),
-            }
-        };
-        items.push(Xattr { name, value });
-    }
-    XattrSet::new(items).ok()
-}
-
-#[cfg(not(unix))]
-fn read_xattrs(_: &Path, _: HashAlgo) -> Option<XattrSet> {
-    None
-}
-
-#[cfg(unix)]
-fn stamp(metadata: &Metadata) -> Stamp {
-    use std::os::unix::fs::MetadataExt;
-    let nanos = i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
-    Stamp {
-        ino: metadata.ino(),
-        ctime: Some(nanos.clamp(i128::from(i64::MIN) + 1, i128::from(i64::MAX)) as i64),
-    }
-}
-
-/// No inode number or change time in stable `std`: files are always hashed.
-#[cfg(not(unix))]
-fn stamp(_: &Metadata) -> Stamp {
-    Stamp::default()
-}
-
-fn read_full(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buffer.len() {
-        match file.read(&mut buffer[filled..]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(filled)
-}
-
-#[cfg(unix)]
-fn device(metadata: &Metadata) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Some(metadata.dev())
-}
-
-#[cfg(not(unix))]
-fn device(_: &Metadata) -> Option<u64> {
-    None
-}
-
-#[cfg(unix)]
-fn meta(metadata: &Metadata) -> Meta {
-    use std::os::unix::fs::MetadataExt;
-    Meta {
-        mode: Some(metadata.mode()),
-        uid: Some(metadata.uid()),
-        gid: Some(metadata.gid()),
-        ..Meta::default()
-    }
-}
-
-#[cfg(windows)]
-fn meta(metadata: &Metadata) -> Meta {
-    use std::os::windows::fs::MetadataExt;
-    Meta {
-        win_attrs: Some(metadata.file_attributes()),
-        ..Meta::default()
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn meta(_: &Metadata) -> Meta {
-    Meta::default()
-}
-
-/// Nanoseconds since the Unix epoch; `i64::MIN` is reserved by the format.
-#[cfg(unix)]
-fn mtime(metadata: &Metadata) -> Option<i64> {
-    use std::os::unix::fs::MetadataExt;
-    let nanos = i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec());
-    Some(nanos.clamp(i128::from(i64::MIN) + 1, i128::from(i64::MAX)) as i64)
-}
-
-#[cfg(windows)]
-fn mtime(metadata: &Metadata) -> Option<i64> {
-    use std::os::windows::fs::MetadataExt;
-    // FILETIME: 100 ns intervals since 1601-01-01.
-    let ticks = i128::from(metadata.last_write_time()) - 116_444_736_000_000_000;
-    Some((ticks * 100).clamp(i128::from(i64::MIN) + 1, i128::from(i64::MAX)) as i64)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn mtime(_: &Metadata) -> Option<i64> {
-    None
-}
-
-#[cfg(unix)]
-fn special_kind(metadata: &Metadata) -> EntryKind {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let file_type = metadata.file_type();
-    if file_type.is_block_device() {
-        EntryKind::BlockDev {
-            rdev: metadata.rdev(),
-        }
-    } else if file_type.is_char_device() {
-        EntryKind::CharDev {
-            rdev: metadata.rdev(),
-        }
-    } else if file_type.is_socket() {
-        EntryKind::Socket
-    } else {
-        EntryKind::Fifo
-    }
-}
-
-#[cfg(not(unix))]
-fn special_kind(_: &Metadata) -> EntryKind {
-    EntryKind::Error { code: 0 }
 }

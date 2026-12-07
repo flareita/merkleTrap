@@ -9,7 +9,7 @@ use std::time::Duration;
 use mt_cas::{Mode, Store};
 use mt_core::HashAlgo;
 use mt_engine::{Change, TreeWriter, diff};
-use mt_scan::{Base, Options, Output, scan};
+use mt_scan::{Base, Options, Output, scan_path};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -33,7 +33,7 @@ fn fixture() -> Fixture {
 
 fn run(store: &Store, root: &Path, base: Option<&Base>) -> (Output, usize) {
     let writer = TreeWriter::new(store).unwrap();
-    let output = scan(root, Options::default(), &writer, base).unwrap();
+    let output = scan_path(root, Options::default(), &writer, base).unwrap();
     let written = writer.new_objects();
     writer.commit().unwrap();
     (output, written)

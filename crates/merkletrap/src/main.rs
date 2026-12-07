@@ -33,10 +33,12 @@ pub enum Command {
     Key(KeyCommand),
     /// Scan a directory and append a record to its target.
     ///
+    /// PATH is a local directory or [USER@]HOST:/PATH on another host, read
+    /// over ssh by `merkletrap agent` installed there, like rsync.
     /// Starts from the last scan of the target: files whose inode, ctime,
     /// size and mtime did not change are not read again.
     Scan {
-        path: PathBuf,
+        path: String,
         /// Target name. Default: HOST:PATH.
         #[arg(long)]
         name: Option<String>,
@@ -45,7 +47,17 @@ pub enum Command {
         full: bool,
         #[command(flatten)]
         options: OptionArgs,
+        /// Command that runs ssh, with its options (like rsync -e).
+        #[arg(long, env = "MERKLETRAP_SSH", default_value = "ssh")]
+        ssh: String,
+        /// merkletrap on the remote host, with a prefix if needed
+        /// (like rsync --rsync-path), such as "sudo merkletrap".
+        #[arg(long, env = "MERKLETRAP_REMOTE_BIN", default_value = "merkletrap")]
+        remote_bin: String,
     },
+    /// Serve a remote scan on stdin and stdout (started by scan over ssh).
+    #[command(hide = true)]
+    Agent,
     /// List the targets.
     Targets,
     /// List the records of a target.
@@ -155,9 +167,9 @@ pub struct OptionArgs {
     /// Descend into other filesystems.
     #[arg(long)]
     cross_fs: bool,
-    /// Leave out a path and everything below it.
+    /// Leave out a path and everything below it (absolute for a remote scan).
     #[arg(long)]
-    exclude: Vec<PathBuf>,
+    exclude: Vec<String>,
 }
 
 #[derive(Args, Clone)]
@@ -169,7 +181,18 @@ pub struct PassphraseArgs {
 }
 
 fn main() -> ExitCode {
-    match commands::run(Cli::parse()) {
+    let cli = Cli::parse();
+    if let Command::Agent = cli.command {
+        // No store: the agent only reads the filesystem of its host.
+        return match commands::agent() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("merkletrap agent: {error:#}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    match commands::run(cli) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("merkletrap: {error:#}");

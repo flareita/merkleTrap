@@ -33,7 +33,21 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             name,
             full,
             options,
-        } => scan(&open(Mode::Write)?, path, &target, name, full, &options)?,
+            ssh,
+            remote_bin,
+        } => {
+            let remote = Remote { ssh, remote_bin };
+            scan(
+                &open(Mode::Write)?,
+                path,
+                &target,
+                name,
+                full,
+                &options,
+                &remote,
+            )?
+        }
+        Command::Agent => unreachable!("handled without a store"),
         Command::Targets => targets(&open(Mode::Read)?)?,
         Command::Log { target } => log(&open(Mode::Read)?, &target)?,
         Command::Changes { target, seq } => return changes(&open(Mode::Read)?, &target, seq),
@@ -300,12 +314,79 @@ fn cached_shadow(store: &Store, target: &str, tree: &Hash) -> Result<Option<Hash
     Ok(shadow.filter(|shadow| cached_tree == Some(*tree) && store.contains(shadow)))
 }
 
-fn options_from_args(args: &OptionArgs) -> Result<ScanOptions> {
+/// Where a scan reads from.
+enum Location {
+    Local(PathBuf),
+    /// `login` as given to ssh (`user@host`), `host` without the user.
+    Remote {
+        login: String,
+        host: String,
+        path: String,
+    },
+}
+
+/// `[USER@]HOST:/PATH` is remote, like rsync, unless it exists locally.
+fn location(given: &str) -> Result<Location> {
+    if let Some((login, path)) = given.split_once(':')
+        && !login.is_empty()
+        && !login.contains('/')
+        && !Path::new(given).exists()
+    {
+        if !path.starts_with('/') {
+            bail!("remote path must be absolute: {given}");
+        }
+        let host = login.rsplit_once('@').map_or(login, |(_, host)| host);
+        // Normalized: no trailing or repeated slashes, so names stay stable.
+        let parts: Vec<&str> = path
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        if parts.contains(&"..") {
+            bail!("remote path must not contain ..: {given}");
+        }
+        return Ok(Location::Remote {
+            login: login.to_owned(),
+            host: host.to_owned(),
+            path: format!("/{}", parts.join("/")),
+        });
+    }
+    Ok(Location::Local(
+        std::fs::canonicalize(given).with_context(|| format!("cannot open {given}"))?,
+    ))
+}
+
+/// How to reach a remote host.
+pub struct Remote {
+    pub ssh: String,
+    pub remote_bin: String,
+}
+
+impl Remote {
+    fn command(&self, login: &str) -> Result<std::process::Command> {
+        let mut parts = self.ssh.split_whitespace();
+        let program = parts.next().context("empty --ssh")?;
+        let mut command = std::process::Command::new(program);
+        command
+            .args(parts)
+            .arg(login)
+            .arg(format!("{} agent", self.remote_bin));
+        Ok(command)
+    }
+}
+
+fn options_from_args(args: &OptionArgs, remote: bool) -> Result<ScanOptions> {
     let mut exclude = Vec::new();
     for path in &args.exclude {
-        let path = std::fs::canonicalize(path)
-            .with_context(|| format!("excluded path {}", path.display()))?;
-        exclude.push(path.into_os_string().into_encoded_bytes());
+        if remote {
+            if !path.starts_with('/') {
+                bail!("excluded path must be absolute on the remote host: {path}");
+            }
+            exclude.push(path.trim_end_matches('/').as_bytes().to_vec());
+        } else {
+            let path =
+                std::fs::canonicalize(path).with_context(|| format!("excluded path {path}"))?;
+            exclude.push(path.into_os_string().into_encoded_bytes());
+        }
     }
     Ok(ScanOptions {
         content: !args.no_content,
@@ -316,13 +397,21 @@ fn options_from_args(args: &OptionArgs) -> Result<ScanOptions> {
     .normalized())
 }
 
+/// Agent side of a remote scan.
+pub fn agent() -> Result<()> {
+    mt_scan::serve_agent(std::io::stdin(), std::io::stdout(), &host_name())?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan(
     store: &Store,
     store_path: &Path,
-    path: &Path,
+    given: &str,
     name: Option<String>,
     full: bool,
     args: &OptionArgs,
+    remote: &Remote,
 ) -> Result<()> {
     #[cfg(windows)]
     eprintln!(
@@ -330,22 +419,23 @@ fn scan(
          ACLs and alternate data streams are not recorded"
     );
     let registry = Registry::new(store);
-    let root =
-        std::fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))?;
-    let host = host_name();
-    let name = name.unwrap_or_else(|| format!("{host}:{}", root.display()));
+    let location = location(given)?;
+    let name = name.unwrap_or_else(|| match &location {
+        Location::Local(root) => format!("{}:{}", host_name(), root.display()),
+        Location::Remote { host, path, .. } => format!("{host}:{path}"),
+    });
     let head = registry.head(&name)?;
 
-    let given = options_from_args(args)?;
+    let given_options = options_from_args(args, matches!(location, Location::Remote { .. }))?;
     let options = match &head {
-        Some(head) if given != default_options() => {
-            if given != head.record.options {
+        Some(head) if given_options != default_options() => {
+            if given_options != head.record.options {
                 bail!("the options of {name} are fixed by its first scan");
             }
-            given
+            given_options
         }
         Some(head) => head.record.options.clone(),
-        None => given,
+        None => given_options,
     };
 
     let shadow = match &head {
@@ -361,18 +451,42 @@ fn scan(
             started: head.record.time,
         });
 
-    let mut exclude: Vec<PathBuf> = options.exclude.iter().map(|p| path_from_bytes(p)).collect();
-    exclude.push(store_path.to_path_buf());
-    let scan_options = mt_scan::Options {
-        hash_content: options.content,
-        xattrs: options.xattrs,
-        one_file_system: !options.cross_fs,
-        exclude,
-    };
-
     let started = Instant::now();
     let writer = TreeWriter::new(store)?;
-    let output = mt_scan::scan(&root, scan_options, &writer, base.as_ref())?;
+    let (output, host) = match &location {
+        Location::Local(root) => {
+            let mut exclude: Vec<PathBuf> =
+                options.exclude.iter().map(|p| path_from_bytes(p)).collect();
+            exclude.push(store_path.to_path_buf());
+            let scan_options = mt_scan::Options {
+                hash_content: options.content,
+                xattrs: options.xattrs,
+                one_file_system: !options.cross_fs,
+                exclude,
+            };
+            let output = mt_scan::scan_path(root, scan_options, &writer, base.as_ref())?;
+            (output, host_name())
+        }
+        Location::Remote { login, path, .. } => {
+            let hints = match &base {
+                Some(base) => mt_scan::hints(&writer, base)?,
+                None => Vec::new(),
+            };
+            let request = mt_scan::Request {
+                root: path.as_bytes().to_vec(),
+                algo: store.algo(),
+                hash_content: options.content,
+                xattrs: options.xattrs,
+                cross_fs: options.cross_fs,
+                exclude: options.exclude.clone(),
+            };
+            let source = mt_scan::RemoteSource::spawn(remote.command(login)?, &request, &hints)?;
+            let output = mt_scan::scan(&source, &writer, base.as_ref())?;
+            let host = source.host().chars().take(255).collect();
+            source.finish()?;
+            (output, host)
+        }
+    };
     let record = RootRecord {
         target: name.clone(),
         seq: head.as_ref().map_or(0, |head| head.record.seq + 1),

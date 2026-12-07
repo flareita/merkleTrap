@@ -4,11 +4,11 @@ use std::path::Path;
 use mt_cas::{Mode, Store};
 use mt_core::{EntryKind, HashAlgo};
 use mt_engine::{Change, TreeReader, TreeWriter, diff};
-use mt_scan::{Options, scan};
+use mt_scan::{Options, scan_path};
 
 fn build(store: &Store, root: &Path, options: Options) -> mt_core::Hash {
     let writer = TreeWriter::new(store).unwrap();
-    let output = scan(root, options, &writer, None).unwrap();
+    let output = scan_path(root, options, &writer, None).unwrap();
     writer.commit().unwrap();
     output.tree.hash
 }

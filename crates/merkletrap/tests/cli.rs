@@ -98,3 +98,76 @@ fn scan_sign_verify() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("FAILED"));
 }
+
+/// A remote scan through a stand-in for ssh that runs the remote command
+/// here: the same child process, pipes and agent as with a real host.
+#[cfg(unix)]
+#[test]
+fn remote_scan_over_ssh() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let data = dir.path().join("data");
+    fs::create_dir_all(data.join("sub")).unwrap();
+    fs::write(data.join("a"), b"one").unwrap();
+    let ssh = dir.path().join("fake-ssh");
+    fs::write(&ssh, "#!/bin/sh\nshift\nexec sh -c \"$*\"\n").unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let remote = |args: &[&str]| {
+        let mut all = vec![
+            "--ssh",
+            ssh.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_merkletrap"),
+        ];
+        all.splice(0..0, args.iter().copied());
+        merkletrap(&store, &all)
+    };
+    let spec = format!("admin@web1:{}/", data.display());
+    let name = format!("web1:{}", data.display());
+
+    ok(&store, &["init"]);
+    let output = remote(&["scan", &spec]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(first.contains(&format!("target   {name}")), "{first}");
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(data.join("sub/new"), b"new").unwrap();
+    let output = remote(&["scan", &spec]);
+    assert!(output.status.success());
+    let changes = merkletrap(&store, &["changes", &name]);
+    assert!(String::from_utf8_lossy(&changes.stdout).contains("A sub/new"));
+
+    // The same directory scanned locally has the same tree.
+    let local = ok(&store, &["scan", data.to_str().unwrap(), "--name", "local"]);
+    let tree = |text: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("tree     "))
+            .unwrap()
+            .to_owned()
+    };
+    let log = ok(&store, &["ls", &format!("{name}@1")]);
+    assert!(log.contains("sub"));
+    let remote_tree = tree(&String::from_utf8_lossy(&remote(&["scan", &spec]).stdout));
+    assert_eq!(remote_tree, tree(&local));
+
+    // A missing remote binary is a clear error, not an empty tree.
+    let output = merkletrap(
+        &store,
+        &[
+            "scan",
+            &spec,
+            "--ssh",
+            ssh.to_str().unwrap(),
+            "--remote-bin",
+            "/nonexistent",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("installed on the remote host"));
+}

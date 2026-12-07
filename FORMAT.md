@@ -343,6 +343,58 @@ shadow <hex>              root ShadowLeaf
 
 The shadow is used only if `tree` is the tree of the last record.
 
-## 14. Later objects
+## 14. Agent protocol
+
+`merkletrap scan [USER@]HOST:/PATH` runs `ssh [USER@]HOST merkletrap agent`
+(`--ssh`, `--remote-bin`) and talks to it over stdin and stdout. The agent keeps
+no state. Frames: u32 little-endian payload length (≤ 1 GiB), payload. Integers
+as in §1, `opt` = u8 0 (absent) or 1 followed by the value.
+
+The first frame in each direction is the raw text `merkletrap agent 1`. A
+different text means an incompatible version.
+
+Local to agent, all sent before reading:
+
+```
+1 Request     bytes root (absolute), u8 algo, u8 flags (bit 0 content, bit 1 xattrs,
+              bit 2 cross filesystems), varint n, bytes exclude[n] (absolute)
+2 Hints       bytes dir (relative, "" = root), varint n, then n times:
+              bytes name, varint ino, zvarint ctime, opt varint size, opt zvarint mtime
+3 EndHints
+```
+
+Hints are what the previous scan saw of entries whose ctime is more than 2 s
+older than its start (§11). Size and mtime only for files with a content hash.
+
+Agent to local:
+
+```
+10 Start      bytes canonical root, zvarint start time (agent clock), bytes host name
+11 Dir        bytes dir (relative), varint n, entry[n]
+12 DirError   bytes dir, varint OS error code (the directory cannot be listed)
+13 Done
+14 Fatal      bytes message
+```
+
+Every listed directory gets one Dir or DirError, in any order, the walk is
+parallel. Entry:
+
+```
+bytes name
+u8 kind              0 file | 1 dir | 2 symlink + bytes target | 3 block + varint rdev
+                     | 4 char + varint rdev | 5 fifo | 6 socket | 7 error + varint code
+opt varint mode, uid, gid, flags, win_attrs
+opt varint size, opt zvarint mtime
+varint ino, opt zvarint ctime
+u8 xattrs            0 none | 1 unchanged | 2 + bytes (encoded Blob XattrSet, §8)
+u8 content           0 not hashed | 1 unchanged | 2 + hash | 3 + varint OS error code
+```
+
+"Unchanged" is allowed only where a hint matches: same inode and ctime for
+xattrs, and same size and mtime too for content. The local side checks it and
+stops the scan otherwise. An agent on a compromised host can still report a
+false state, as any agent can.
+
+## 15. Later objects
 
 ShadowNode: chunked shadow of very large directories.
