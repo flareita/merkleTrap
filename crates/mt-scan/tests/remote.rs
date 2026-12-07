@@ -11,8 +11,8 @@ use mt_cas::{Mode, Store};
 use mt_core::HashAlgo;
 use mt_engine::TreeWriter;
 use mt_scan::{
-    AGENT_PROTOCOL, Base, Error, Options, Output, RemoteSource, Request, hints, scan, scan_path,
-    serve_agent,
+    AGENT_PROTOCOL, Base, Error, Hints, Known, Options, Output, RemoteSource, Request, hints,
+    refuse_agent, scan, scan_path, serve_agent,
 };
 
 struct Fixture {
@@ -191,4 +191,30 @@ fn agent_claiming_unchanged_content_is_refused() {
         frame(out, &[13]);
     });
     assert!(matches!(error, Error::Source(_)), "{error}");
+}
+
+#[test]
+fn refusing_agent_reads_every_hint_and_explains() {
+    let f = fixture();
+    // More hints than a pipe holds: the local side writes them all first.
+    let many: Hints = (0..50_000u64)
+        .map(|i| {
+            let known = Known {
+                ino: i,
+                ctime: 1,
+                size: Some(i),
+                mtime: Some(1),
+            };
+            (format!("file{i}").into_bytes(), known)
+        })
+        .collect();
+    let hints = vec![(Vec::new(), many)];
+    let (agent_in, to_agent) = pipe().unwrap();
+    let (from_agent, agent_out) = pipe().unwrap();
+    let agent = std::thread::spawn(move || refuse_agent(agent_in, agent_out, "not here"));
+    let error = RemoteSource::start(from_agent, to_agent, &request(&f.data), &hints)
+        .err()
+        .expect("refused");
+    agent.join().unwrap().unwrap();
+    assert!(error.to_string().contains("not here"), "{error}");
 }

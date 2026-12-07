@@ -84,6 +84,24 @@ fn message(kind: u8) -> Out {
 
 // ---------------------------------------------------------------- agent
 
+/// Answer a scan request with an error, for a host where the agent does
+/// not run. The request is read to its end, so that the local side is not
+/// left blocked writing its hints.
+pub fn refuse_agent(mut input: impl Read, output: impl Write, why: &str) -> io::Result<()> {
+    let mut output = BufWriter::new(output);
+    write_frame(&mut output, AGENT_PROTOCOL)?;
+    let mut out = message(FATAL);
+    out.bytes(why.as_bytes());
+    write_frame(&mut output, &out.0)?;
+    output.flush()?;
+    while let Some(frame) = read_frame(&mut input)? {
+        if frame.first() == Some(&END_HINTS) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Serve one scan request: read it from `input`, write the listings to
 /// `output`. `host` names this host in the answer.
 pub fn serve_agent(mut input: impl Read, output: impl Write + Send, host: &str) -> io::Result<()> {

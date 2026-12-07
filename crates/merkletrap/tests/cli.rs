@@ -101,7 +101,7 @@ fn scan_sign_verify() {
 
 /// A remote scan through a stand-in for ssh that runs the remote command
 /// here: the same child process, pipes and agent as with a real host.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn remote_scan_over_ssh() {
     use std::os::unix::fs::PermissionsExt;

@@ -67,6 +67,8 @@ one with every other command.
 * The same `merkletrap` binary is installed on the server. Its agent keeps no
   state and writes nothing there: store, keys and signatures stay on the local
   side.
+* The agent runs on Linux only, where it can confine itself. The local side
+  can be Linux or macOS.
 * File content never crosses the network. The agent hashes on the server and
   sends metadata and hashes only.
 * The local side sends up front what the previous scan saw, the agent reads
@@ -95,7 +97,8 @@ Before reading its request the agent confines itself:
 * as root it becomes user `nobody` with one capability, `CAP_DAC_READ_SEARCH`,
   the right to read every file and directory
 * Landlock forbids writes, file creation, program execution and, where the
-  kernel supports it, TCP and signals to other processes
+  kernel supports it, TCP and signals to other processes (Linux 5.13 or newer,
+  older kernels print `Landlock not available`)
 * files are opened without following links or blocking, and must still be the
   file seen a moment before, directories are opened with no link in their path
 

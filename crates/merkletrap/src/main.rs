@@ -189,12 +189,26 @@ pub struct PassphraseArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::Agent = cli.command {
+        // Its protections exist on Linux only: elsewhere the agent refuses,
+        // and the local side shows why.
+        #[cfg(not(target_os = "linux"))]
+        return match mt_scan::refuse_agent(
+            std::io::stdin(),
+            std::io::stdout(),
+            "the agent runs only on Linux",
+        ) {
+            Ok(()) => ExitCode::from(2),
+            Err(error) => {
+                eprintln!("merkletrap agent: {error}");
+                ExitCode::from(2)
+            }
+        };
         // First, while the process has a single thread.
         #[cfg(target_os = "linux")]
         match sandbox::restrict() {
-            Ok(applied) if applied.landlock.is_none() => eprintln!(
-                "merkletrap agent: warning: no Landlock in this kernel, writes are not blocked"
-            ),
+            Ok(applied) if applied.landlock.is_none() => {
+                eprintln!("merkletrap agent: warning: Landlock not available")
+            }
             Ok(_) => {}
             Err(error) => {
                 eprintln!("merkletrap agent: cannot restrict itself: {error}");
@@ -202,6 +216,7 @@ fn main() -> ExitCode {
             }
         }
         // No store: the agent only reads the filesystem of its host.
+        #[cfg(target_os = "linux")]
         return match commands::agent() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

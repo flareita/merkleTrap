@@ -398,7 +398,8 @@ seen by lstat (ESTALE otherwise). Directories are opened below the root with
 no link in any component (openat2 RESOLVE_NO_SYMLINKS). Kernel and automount
 filesystems (proc, sysfs, debugfs, cgroup, autofs and the like) are never entered.
 
-On Linux the agent restricts itself before reading its request. Run as root it
+The agent runs on Linux only, elsewhere it answers its version and a Fatal.
+It restricts itself before reading its request. Run as root it
 becomes user nobody with only CAP_DAC_READ_SEARCH (read every file and
 directory), in every capability set. Landlock then forbids writes, file
 creation, execution and, where the kernel supports it, TCP and signals outside.

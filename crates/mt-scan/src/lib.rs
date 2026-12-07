@@ -31,7 +31,7 @@ use mt_engine::{Child, DirRef, TreeReader, TreeWriter, apply_dir};
 use rayon::prelude::*;
 
 pub use local::{LocalSource, Options};
-pub use remote::{AGENT_PROTOCOL, RemoteSource, Request, serve_agent};
+pub use remote::{AGENT_PROTOCOL, RemoteSource, Request, refuse_agent, serve_agent};
 pub use source::{Content, Hints, Known, Listed, ListedKind, Source, Xattrs};
 
 #[derive(Debug, thiserror::Error)]

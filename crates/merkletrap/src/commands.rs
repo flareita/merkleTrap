@@ -398,6 +398,7 @@ fn options_from_args(args: &OptionArgs, remote: bool) -> Result<ScanOptions> {
 }
 
 /// Agent side of a remote scan.
+#[cfg(target_os = "linux")]
 pub fn agent() -> Result<()> {
     mt_scan::serve_agent(std::io::stdin(), std::io::stdout(), &host_name())?;
     Ok(())
