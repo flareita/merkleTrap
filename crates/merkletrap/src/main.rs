@@ -1,4 +1,4 @@
-//! merkletrap command line (milestone M1: build, list and compare trees).
+//! merkletrap command line: build, list and compare trees.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

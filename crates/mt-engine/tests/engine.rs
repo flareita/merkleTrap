@@ -348,7 +348,7 @@ proptest! {
     }
 }
 
-// ---------------------------------------------------------------- incremental update (M2)
+// ---------------------------------------------------------------- incremental update
 
 use mt_engine::chunk::is_boundary;
 use mt_engine::{ChangeSet, Error, apply};

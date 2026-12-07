@@ -1,0 +1,256 @@
+# merkleTrap object format (v1)
+
+Byte-level specification of the objects in the content-addressed store.
+Normative: the identity of an object is the hash of its bytes, so every
+implementation must produce exactly these bytes.
+
+## 0. Principles
+
+* One valid encoding per value. Decoders reject every other form: non-minimal
+  varints, palette out of order, non-maximal shared prefixes, trailing bytes,
+  unknown bits. Tested property: if `decode(b)` succeeds, `encode(decode(b)) == b`.
+* No generic serialization library (bincode, rkyv, protobuf). They guarantee
+  neither canonical output nor long-term stability.
+* Columnar nodes: metadata palette, front-coded names, delta-coded times,
+  hashes packed at the end.
+
+## 1. Primitives
+
+| Name | Encoding |
+|---|---|
+| `u8` | 1 byte |
+| `varint` | unsigned LEB128, at most 10 bytes, value ≤ `u64::MAX`, minimal (last byte is not `0x00` unless the value is 0) |
+| `varint32` | `varint` with value ≤ `u32::MAX` |
+| `zvarint` | `i64` zigzag-encoded (`(n << 1) ^ (n >> 63)`), then `varint` |
+| `ovarint` | optional value: `0` = absent, else `varint(v + 1)`, `v ≤ u64::MAX - 1` |
+| `hash` | 32 bytes |
+| `bytes` | `varint` length, then the bytes |
+
+All multi-byte integers are varints. There are no fixed-width fields.
+
+## 2. Hashing
+
+One algorithm per store: `blake3` (default) or `sha3-256`.
+
+Objects (nodes, blobs, records) are hashed with domain separation:
+
+* BLAKE3: `blake3::derive_key(context, bytes)`
+* SHA3-256: `SHA3-256(u8 len(context) ‖ context ‖ bytes)`
+
+| Domain | Context |
+|---|---|
+| DirLeaf | `merkletrap v1 dir-leaf` |
+| DirNode | `merkletrap v1 dir-node` |
+| Blob | `merkletrap v1 blob` |
+| Chunk boundary | `merkletrap v1 chunk-boundary` |
+| ShadowLeaf | `merkletrap v1 shadow-leaf` |
+| ShadowNode | `merkletrap v1 shadow-node` |
+| RootRecord | `merkletrap v1 root-record` |
+| ChangeSet | `merkletrap v1 changeset` |
+| Policy | `merkletrap v1 policy` |
+
+The hash covers all bytes of the object, header included.
+
+File content uses the plain hash, without domain, so it matches `b3sum` and
+`sha3sum`. A content hash is never read as a node.
+
+## 3. Header
+
+```
+u8 type      0x01 DirLeaf | 0x02 DirNode | 0x03 Blob
+             reserved: 0x10 ShadowLeaf, 0x11 ShadowNode, 0x20 RootRecord, 0x21 ChangeSet
+u8 version   0x01
+```
+
+## 4. Agg
+
+Totals of the subtree below a node.
+
+```
+varint files   non-directory entries (files, symlinks, devices, fifos, sockets, errors)
+varint dirs    directories
+varint bytes   sum of regular file sizes
+```
+
+## 5. Meta (palette element)
+
+```
+varint fields   bitmap, unknown bits are an error
+  bit 0 mode       varint32
+  bit 1 uid        varint32
+  bit 2 gid        varint32
+  bit 3 flags      varint32   chflags (macOS), FS_IOC_GETFLAGS (Linux)
+  bit 4 win_attrs  varint32   FILE_ATTRIBUTE_* (Windows)
+  bit 5 acl        hash       Blob: macOS ACL or Windows security descriptor
+  bit 6 xattrs     hash       Blob: XattrSet (on Linux also POSIX ACLs, SELinux, capabilities)
+  bit 7 streams    hash       Blob: StreamSet (Windows alternate data streams)
+present fields follow in bit order
+```
+
+## 6. DirLeaf (`0x01`)
+
+```
+header
+agg
+varint n                       entries, 0 = empty directory
+-- if n > 0:
+varint p                       palette size, 1 ≤ p ≤ n
+Meta × p                       in order of first use, no duplicates
+u8 has_base                    1 if any entry has an mtime, else 0
+zvarint base_mtime             only if has_base = 1, the minimum mtime
+-- columns, n values each:
+u8      kind[n]
+varint  meta_idx[n]            palette index
+name[n]                        varint shared ‖ varint suffix_len (≥ 1) ‖ suffix
+ovarint size[n]
+ovarint mtime_delta[n]         mtime - base_mtime, nanoseconds
+extra                          only for kinds that have one, in entry order
+hash    hash[n']               only for kinds that have one, in entry order
+-- end, no trailing bytes
+```
+
+`kind`: low nibble = type, bit `0x80` = content hashed (File only). Other bits are 0.
+
+| Value | Type | extra | hash |
+|---|---|---|---|
+| 0 | File | | content hash if bit `0x80` |
+| 1 | Dir | | subtree root (required) |
+| 2 | Symlink | `bytes` target, 1..=65536 bytes | |
+| 3 | BlockDev | `varint` rdev | |
+| 4 | CharDev | `varint` rdev | |
+| 5 | Fifo | | |
+| 6 | Socket | | |
+| 7 | Error | `varint32` OS error code | |
+
+Names: raw OS bytes (WTF-8 on Windows), 1..=1024 bytes, no `0x00` or `/`, not
+`.` or `..`, strictly increasing by bytes. `shared` is the exact length of the
+common prefix with the previous name (0 for the first), the suffix is the rest.
+
+Palette: scan entries in order, append every Meta not seen before. Every
+palette element is used by at least one entry.
+
+Decoder limit: `n ≤ 65536`.
+
+## 7. DirNode (`0x02`)
+
+Inner node of the prolly tree of a large directory.
+
+```
+header
+varint32 level          ≥ 1, leaves are level 0
+varint m                children, ≥ 1 (1 only for the last node of a level)
+name[m]                 last key of each child, front-coded, strictly increasing
+varint entries[m]       directory entries below each child (not recursive), ≥ 1
+agg[m]                  totals of each child
+hash[m]                 child hashes
+```
+
+Node totals and entry count are the saturating sums over the children and are
+not stored. Per-child values let an update recompute totals and the directory
+shape without reading unchanged children.
+
+Chunk boundaries are checked at tree level, not per node.
+
+## 8. Blob (`0x03`)
+
+```
+header
+u8    kind      1 MacAcl | 2 WinSecurityDescriptor | 3 XattrSet | 4 StreamSet
+bytes payload   not empty
+```
+
+`MacAcl` and `WinSecurityDescriptor` hold the bytes returned by the OS (native
+external form, self-relative security descriptor). Linux POSIX ACLs are xattrs
+(`system.posix_acl_*`) and live in the XattrSet.
+
+XattrSet payload:
+
+```
+varint count, ≥ 1
+per attribute, strictly increasing by name:
+  bytes name, 1..=255 bytes
+  u8    tag   0 = inline value | 1 = hash only
+  tag 0: bytes value, 0..=4096 bytes
+  tag 1: varint len (> 4096) ‖ hash (plain hash of the value)
+```
+
+StreamSet payload:
+
+```
+varint count, ≥ 1
+per stream, strictly increasing by name:
+  bytes  name, 1..=1024 bytes
+  varint size
+  hash   plain hash of the stream content
+```
+
+## 9. Directory chunking (prolly tree)
+
+Fixed in v1. Changing them changes every root.
+
+| Parameter | Value |
+|---|---|
+| `SMALL_DIR` | 128: a directory with at most 128 entries is one DirLeaf |
+| `CHUNK_BITS` | 6: 64 entries per chunk on average |
+| `MAX_CHUNK` | 1024: forced split |
+
+`boundary(level, key)`: the low 6 bits of the first 8 bytes (little-endian) of
+`H(ChunkBoundary, u32le(level) ‖ key)` are zero.
+
+Leaves (level 0): entries in name order fill a chunk. The chunk closes after an
+entry if `boundary(0, name)`, if it holds `MAX_CHUNK` entries, or if the entry
+is the last one. Each chunk is a DirLeaf.
+
+Inner levels (1, 2, …): items `(last key, hash, entries, agg)` of the level
+below are grouped in order. A group closes after an item if it holds
+`MAX_CHUNK` items, or if it holds at least 2 and `boundary(level, last key)`.
+Items left at the end form the last group, even a single one. Each group is a
+DirNode, children of a level-L node are always level L-1. Levels are added until
+one item remains: its hash is the directory hash.
+
+Only the last node of each level (the right edge) can be closed by the end of
+the data. Every other node is closed by a boundary or by `MAX_CHUNK`, which lets
+updates reuse whole unchanged subtrees.
+
+Boundaries depend only on names. Changing an entry moves no boundary, and the
+tree is a function of the set of entries.
+
+## 10. Packs and indexes
+
+Local storage format, not part of object hashes. Fixed-width little-endian
+integers for direct mmap access. Checksum = plain hash with the store algorithm.
+
+Pack `objects/packs/pack-<checksum>.pack`:
+
+```
+"MTPACK\0\x01"                8 bytes
+record*                       varint length ‖ object bytes
+u64 count                     records
+checksum                      32 bytes, hash of all preceding bytes = pack id
+```
+
+Index `objects/packs/pack-<checksum>.idx`:
+
+```
+"MTIDX\0\0\x01"               8 bytes
+pack checksum                 32 bytes
+u64 count
+u32 fanout[256]               fanout[b] = ids whose first byte is ≤ b
+id[count]                     32 bytes each, sorted
+u64 offset[count]             record position in the pack
+checksum                      32 bytes, hash of all preceding bytes
+```
+
+Write order: pack to a temporary file, fsync, rename, fsync directory, then the
+index the same way. On open for writing: `.tmp` files are removed, a pack
+without index is reindexed if its checksum is valid, else renamed to
+`.pack.corrupt`. Every object read is checked against its id.
+
+Compression: none in v1. On `/usr` (55k entries) zlib-9 over whole packs saves
+24% with content hashes (incompressible) and 53% with metadata only, on a few MB.
+
+## 11. Later objects
+
+ShadowLeaf, ShadowNode, RootRecord and ChangeSet will be specified later.
+ShadowLeaf will be aligned by position with its DirLeaf (no repeated names or
+hashes), with delta-coded columns `ino`, `size`, `mtime`, `ctime`.

@@ -2,7 +2,7 @@
 //! compares two trees, skipping every subtree whose hash is unchanged.
 //!
 //! Directories with more than [`chunk::SMALL_DIR`] entries are split into a
-//! prolly tree (ARCHITECTURE.md §3.2, FORMAT.md §9).
+//! prolly tree (FORMAT.md §9).
 
 pub mod chunk;
 mod diff;

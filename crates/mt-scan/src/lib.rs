@@ -1,8 +1,6 @@
 //! Filesystem scanner.
 //!
-//! This is the portable `std::fs` backend: it reads and hashes everything.
-//! The per-OS backends, the shadow tree and the change journals of
-//! ARCHITECTURE.md §5 build on it in milestone M3.
+//! Portable `std::fs` backend: reads and hashes everything.
 
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};

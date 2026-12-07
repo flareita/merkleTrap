@@ -1,4 +1,4 @@
-//! Content-addressed store on the filesystem (ARCHITECTURE.md §4, FORMAT.md §10).
+//! Content-addressed store on the filesystem (FORMAT.md §10).
 //!
 //! Objects live in append-only pack files with a sorted, memory-mapped index.
 //! Every object read is checked against its id.

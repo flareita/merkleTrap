@@ -1,4 +1,4 @@
-//! Incremental copy-on-write update of a tree (ARCHITECTURE.md §3.4).
+//! Incremental copy-on-write update of a tree.
 //!
 //! A [`ChangeSet`] lists entries to put or delete, by path. [`apply`] starts
 //! from the previous root and rewrites only what the changes touch:
