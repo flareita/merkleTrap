@@ -13,12 +13,17 @@ mod hash;
 mod meta;
 mod name;
 mod node;
+mod shadow;
 pub mod varint;
 
-pub use blob::{Blob, RawBytes, Stream, StreamSet, Xattr, XattrSet, XattrValue};
+pub use blob::{
+    Blob, MAX_INLINE_XATTR, MAX_XATTR_NAME, RawBytes, Stream, StreamSet, Xattr, XattrSet,
+    XattrValue,
+};
 pub use entry::{Entry, EntryKind};
 pub use error::{Error, Result};
 pub use hash::{ContentHasher, Domain, Hash, HashAlgo};
 pub use meta::Meta;
 pub use name::Name;
 pub use node::{Agg, ChildRef, DirLeaf, DirNode, FORMAT_VERSION, Object, ObjectType, peek_type};
+pub use shadow::{ShadowLeaf, Stamp};

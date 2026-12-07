@@ -57,8 +57,8 @@ File content uses the plain hash, without domain, so it matches `b3sum` and
 ## 3. Header
 
 ```
-u8 type      0x01 DirLeaf | 0x02 DirNode | 0x03 Blob
-             reserved: 0x10 ShadowLeaf, 0x11 ShadowNode, 0x20 RootRecord, 0x21 ChangeSet
+u8 type      0x01 DirLeaf | 0x02 DirNode | 0x03 Blob | 0x10 ShadowLeaf
+             reserved: 0x11 ShadowNode, 0x20 RootRecord, 0x21 ChangeSet
 u8 version   0x01
 ```
 
@@ -249,8 +249,57 @@ without index is reindexed if its checksum is valid, else renamed to
 Compression: none in v1. On `/usr` (55k entries) zlib-9 over whole packs saves
 24% with content hashes (incompressible) and 53% with metadata only, on a few MB.
 
-## 11. Later objects
+## 11. ShadowLeaf (`0x10`)
 
-ShadowLeaf, ShadowNode, RootRecord and ChangeSet will be specified later.
-ShadowLeaf will be aligned by position with its DirLeaf (no repeated names or
-hashes), with delta-coded columns `ino`, `size`, `mtime`, `ctime`.
+Stat cache of one scanned directory, not part of the tree hash. It lets the
+next scan skip reading files that did not change. One ShadowLeaf covers a whole
+directory, aligned by position with its entries in name order. Shadows form a
+tree parallel to the directory tree.
+
+```
+header
+hash dir                       tree hash of the directory described
+varint n                       entries of that directory
+-- if n > 0:
+u8 has_base                    1 if any entry has a ctime, else 0
+zvarint base_ctime             only if has_base = 1, the minimum ctime
+zvarint ino_delta[n]           ino - previous ino (wrapping, first previous = 0), 0 = unknown
+ovarint ctime_delta[n]         ctime - base_ctime, nanoseconds
+-- always:
+varint d                       subdirectories, d ≤ n
+hash child[d]                  ShadowLeaf of each directory entry, in entry order
+-- end, no trailing bytes
+```
+
+A shadow applies to a directory only if `dir` is its tree hash, `n` its entry
+count and `d` its number of directory entries. Otherwise it is ignored.
+
+A scan reuses the content hash of a regular file only if inode, ctime, size and
+mtime are unchanged and the ctime is more than 2 s older than the start of the
+previous scan (a change in the same clock tick would otherwise go unnoticed).
+Extended attributes are reused under the same condition on inode and ctime.
+Without a ctime (Windows) files are always hashed.
+
+The shadow is a cache: deleting it costs a full read on the next scan. A
+writer of the store can forge it to hide a content change from incremental
+scans, `build --full` does not use it.
+
+## 12. Store cache
+
+`cache/` holds files that only speed things up and can be deleted at any time.
+
+`cache/scan-<hash>`, one per scanned directory, `<hash>` = plain hash of
+`"merkletrap last scan\0" ‖ canonical path`:
+
+```
+merkletrap-scan 1
+path <canonical path, informative>
+tree <hex>
+shadow <hex>
+started <nanoseconds since the Unix epoch>
+```
+
+## 13. Later objects
+
+ShadowNode (chunked shadow of very large directories), RootRecord and
+ChangeSet will be specified later.

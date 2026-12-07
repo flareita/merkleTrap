@@ -13,6 +13,7 @@ use crate::{Error, PackWriter, Result};
 const CONFIG: &str = "config";
 const LOCK: &str = "LOCK";
 const PACKS: &str = "objects/packs";
+const CACHE: &str = "cache";
 const STORE_FORMAT: &str = "merkletrap-store 1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +217,39 @@ impl Store {
             return Err(Error::ReadOnly);
         }
         Ok(PackWriter::new(self, self.packs_dir()))
+    }
+
+    /// A file of the cache: data that only speeds things up and can be
+    /// deleted at any time, such as the state of the last scan.
+    pub fn cache_read(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.cache_path(name)?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).at(&path),
+        }
+    }
+
+    /// Replace a cache file durably. Requires [`Mode::Write`].
+    pub fn cache_write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        if self.mode != Mode::Write {
+            return Err(Error::ReadOnly);
+        }
+        let path = self.cache_path(name)?;
+        let dir = self.root.join(CACHE);
+        fs::create_dir_all(&dir).at(&dir)?;
+        write_durable(&path, bytes)
+    }
+
+    fn cache_path(&self, name: &str) -> Result<PathBuf> {
+        let valid = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid {
+            return Err(Error::Corrupt(format!("invalid cache name {name:?}")));
+        }
+        Ok(self.root.join(CACHE).join(name))
     }
 
     pub fn stats(&self) -> StoreStats {

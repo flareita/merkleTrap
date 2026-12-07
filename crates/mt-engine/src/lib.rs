@@ -14,5 +14,5 @@ mod writer;
 pub use diff::{Change, diff};
 pub use error::{Error, Result};
 pub use reader::{Node, TreeReader};
-pub use update::{ChangeSet, Op, apply};
+pub use update::{ChangeSet, Op, apply, apply_dir};
 pub use writer::{Child, DirRef, TreeWriter};

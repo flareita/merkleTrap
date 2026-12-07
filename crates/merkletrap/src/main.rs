@@ -28,12 +28,21 @@ enum Command {
         #[arg(long, default_value = "blake3", value_parser = ["blake3", "sha3-256"])]
         hash: String,
     },
-    /// Scan a directory and store its tree; prints the tree hash.
+    /// Scan a directory and store its tree, prints the tree hash.
+    ///
+    /// Starts from the last scan of the same directory: files whose inode,
+    /// ctime, size and mtime did not change are not read again.
     Build {
         path: PathBuf,
         /// Record metadata only, do not hash file content.
         #[arg(long)]
         no_content: bool,
+        /// Do not record extended attributes.
+        #[arg(long)]
+        no_xattrs: bool,
+        /// Ignore the last scan: read and hash everything.
+        #[arg(long)]
+        full: bool,
         /// Descend into other filesystems.
         #[arg(long)]
         cross_fs: bool,
@@ -80,9 +89,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Build {
             path: target,
             no_content,
+            no_xattrs,
+            full,
             cross_fs,
             exclude,
-        } => build(path, target, !no_content, !cross_fs, exclude)?,
+        } => {
+            let options = mt_scan::Options {
+                hash_content: !no_content,
+                xattrs: !no_xattrs,
+                one_file_system: !cross_fs,
+                exclude: exclude.clone(),
+            };
+            build(path, target, options, *full)?
+        }
         Command::Ls { tree, path: inside } => {
             ls(&Store::open(path, Mode::Read)?, tree, inside.as_deref())?
         }
@@ -111,28 +130,100 @@ fn run(cli: Cli) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn build(
-    store_path: &Path,
-    target: &Path,
-    hash_content: bool,
-    one_fs: bool,
-    exclude: &[PathBuf],
-) -> Result<()> {
-    let store = Store::open(store_path, Mode::Write)?;
-    let mut exclude = exclude.to_vec();
-    exclude.push(store_path.to_path_buf());
-    let options = mt_scan::Options {
-        hash_content,
-        one_file_system: one_fs,
-        exclude,
+/// State of the last scan of one directory, kept in the store cache.
+struct LastScan {
+    tree: Hash,
+    shadow: Hash,
+    started: i64,
+}
+
+const LAST_SCAN_FORMAT: &str = "merkletrap-scan 1";
+
+/// Cache file name for a scanned directory.
+fn last_scan_name(store: &Store, target: &Path) -> String {
+    let mut key = b"merkletrap last scan\0".to_vec();
+    key.extend_from_slice(target.as_os_str().as_encoded_bytes());
+    format!("scan-{}", store.algo().content(&key))
+}
+
+fn read_last_scan(store: &Store, target: &Path) -> Result<Option<LastScan>> {
+    let Some(bytes) = store.cache_read(&last_scan_name(store, target))? else {
+        return Ok(None);
     };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines();
+    if lines.next() != Some(LAST_SCAN_FORMAT) {
+        return Ok(None);
+    }
+    let (mut tree, mut shadow, mut started) = (None, None, None);
+    for line in lines {
+        match line.split_once(' ') {
+            Some(("tree", hex)) => tree = Hash::from_hex(hex),
+            Some(("shadow", hex)) => shadow = Hash::from_hex(hex),
+            Some(("started", value)) => started = value.parse().ok(),
+            _ => {}
+        }
+    }
+    let (Some(tree), Some(shadow), Some(started)) = (tree, shadow, started) else {
+        return Ok(None);
+    };
+    // Objects may be gone (store replaced, future garbage collection).
+    if !store.contains(&tree) || !store.contains(&shadow) {
+        return Ok(None);
+    }
+    Ok(Some(LastScan {
+        tree,
+        shadow,
+        started,
+    }))
+}
+
+fn write_last_scan(store: &Store, target: &Path, scan: &LastScan) -> Result<()> {
+    let text = format!(
+        "{LAST_SCAN_FORMAT}\npath {}\ntree {}\nshadow {}\nstarted {}\n",
+        target.display(),
+        scan.tree,
+        scan.shadow,
+        scan.started
+    );
+    Ok(store.cache_write(&last_scan_name(store, target), text.as_bytes())?)
+}
+
+fn build(store_path: &Path, target: &Path, options: mt_scan::Options, full: bool) -> Result<()> {
+    let store = Store::open(store_path, Mode::Write)?;
+    let target = &std::fs::canonicalize(target)
+        .with_context(|| format!("cannot open {}", target.display()))?;
+    let mut options = options;
+    options.exclude.push(store_path.to_path_buf());
+    let last = if full {
+        None
+    } else {
+        read_last_scan(&store, target)?
+    };
+    let base = last.as_ref().map(|last| mt_scan::Base {
+        tree: last.tree,
+        shadow: last.shadow,
+        started: last.started,
+    });
+
     let started = Instant::now();
     let writer = TreeWriter::new(&store)?;
-    let (tree, stats) = mt_scan::scan(target, options, &writer)?;
+    let output = mt_scan::scan(target, options, &writer, base.as_ref())?;
     let scanned = started.elapsed();
     let committed = writer.commit()?;
+    write_last_scan(
+        &store,
+        target,
+        &LastScan {
+            tree: output.tree.hash,
+            shadow: output.shadow,
+            started: output.started,
+        },
+    )?;
     let total = started.elapsed();
 
+    let (tree, stats) = (&output.tree, &output.stats);
+    let count = |n: &std::sync::atomic::AtomicU64| n.load(Ordering::Relaxed);
     println!("tree     {}", tree.hash);
     println!(
         "content  {} files, {} dirs, {}",
@@ -140,12 +231,24 @@ fn build(
         tree.agg.dirs,
         human_bytes(tree.agg.bytes)
     );
+    match &last {
+        Some(last) if last.tree == tree.hash => println!("changes  none since the last scan"),
+        Some(_) => println!("changes  since the last scan, see diff"),
+        None => println!("changes  first scan"),
+    }
     println!(
         "hashed   {} files, {}",
-        stats.hashed_files.load(Ordering::Relaxed),
-        human_bytes(stats.hashed_bytes.load(Ordering::Relaxed))
+        count(&stats.hashed_files),
+        human_bytes(count(&stats.hashed_bytes))
     );
-    let errors = stats.errors.load(Ordering::Relaxed);
+    if last.is_some() {
+        println!(
+            "reused   {} file hashes, {} unchanged dirs",
+            count(&stats.reused_files),
+            count(&stats.unchanged_dirs)
+        );
+    }
+    let errors = count(&stats.errors);
     if errors > 0 {
         println!("errors   {errors} entries recorded as unreadable");
     }
@@ -160,6 +263,9 @@ fn build(
         scanned.as_secs_f64(),
         (total - scanned).as_secs_f64()
     );
+    if let Some(last) = last.filter(|last| last.tree != tree.hash) {
+        println!("previous {}", last.tree);
+    }
     Ok(())
 }
 
@@ -215,8 +321,11 @@ fn describe(entry: &Entry) -> String {
         EntryKind::Error { code } => format!("error {code}"),
         _ => String::new(),
     };
+    let mtime = entry
+        .mtime
+        .map_or_else(|| "-".into(), |t| format_time(t, false));
     format!(
-        "{}{mode} {owner:>11} {:>12}  {}  {detail}",
+        "{}{mode} {owner:>11} {:>12}  {mtime:<19}  {}  {detail}",
         kind_char(&entry.kind),
         opt(entry.size),
         entry.name
@@ -240,7 +349,8 @@ fn field_changes(old: &Entry, new: &Entry) -> Vec<String> {
     };
     field("content", content(old), content(new));
     field("size", opt(old.size), opt(new.size));
-    field("mtime", opt(old.mtime), opt(new.mtime));
+    let time = |t: Option<i64>| t.map_or_else(|| "-".into(), |t| format_time(t, true));
+    field("mtime", time(old.mtime), time(new.mtime));
     let (a, b): (&Meta, &Meta) = (&old.meta, &new.meta);
     let octal = |m: Option<u32>| m.map_or_else(|| "-".into(), |m| format!("{m:o}"));
     field("mode", octal(a.mode), octal(b.mode));
@@ -290,5 +400,52 @@ fn human_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// UTC date of a time in nanoseconds since the Unix epoch:
+/// `2026-12-07 18:00:50`, with `.123456789` when `precise`.
+fn format_time(nanos: i64, precise: bool) -> String {
+    let seconds = nanos.div_euclid(1_000_000_000);
+    let fraction = nanos.rem_euclid(1_000_000_000);
+    let (days, secs) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let mut out = format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    );
+    if precise && fraction != 0 {
+        out.push_str(&format!(".{fraction:09}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_time;
+
+    #[test]
+    fn dates() {
+        assert_eq!(format_time(0, true), "1970-01-01 00:00:00");
+        assert_eq!(
+            format_time(951_782_400_000_000_000, false),
+            "2000-02-29 00:00:00"
+        );
+        assert_eq!(
+            format_time(1_796_666_450_093_000_000, true),
+            "2026-12-07 18:00:50.093000000"
+        );
+        assert_eq!(format_time(-1, true), "1969-12-31 23:59:59.999999999");
     }
 }

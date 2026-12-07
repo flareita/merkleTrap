@@ -136,6 +136,40 @@ pub fn apply(writer: &TreeWriter<'_>, base: &Hash, changes: &ChangeSet) -> Resul
     updater.dir("", Some(*base), &changes.root)
 }
 
+/// Apply edits to the entries of one directory, `base`, without looking at
+/// its subdirectories: each edit names an entry and gives its new state
+/// (`None` deletes it). Edits must be sorted by name, without duplicates.
+/// Unchanged parts of the prolly tree are reused as in [`apply`].
+pub fn apply_dir(
+    writer: &TreeWriter<'_>,
+    base: &Hash,
+    edits: Vec<(Name, Option<Child>)>,
+) -> Result<DirRef> {
+    if edits.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+        return Err(Error::InvalidPath("edits are not sorted by name".into()));
+    }
+    if let Some((name, _)) = edits.iter().find(|(name, child)| {
+        child
+            .as_ref()
+            .is_some_and(|child| child.entry.name != *name)
+    }) {
+        return Err(Error::InvalidPath(format!(
+            "{name}: entry has another name"
+        )));
+    }
+    let updater = Updater {
+        writer,
+        reader: TreeReader::new(writer.store()),
+    };
+    if edits.is_empty() {
+        return Ok(DirRef {
+            hash: *base,
+            agg: updater.reader.agg(base)?,
+        });
+    }
+    updater.apply_edits(base, edits)
+}
+
 struct Updater<'w, 's> {
     writer: &'w TreeWriter<'s>,
     reader: TreeReader<'s>,

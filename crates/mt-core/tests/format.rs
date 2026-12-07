@@ -282,6 +282,48 @@ fn hex_round_trip() {
     assert!("xyz".parse::<Hash>().is_err());
 }
 
+fn sample_shadow() -> ShadowLeaf {
+    let stamps = vec![
+        Stamp {
+            ino: 100,
+            ctime: Some(1_000),
+        },
+        Stamp {
+            ino: 98,
+            ctime: None,
+        },
+        Stamp {
+            ino: 0,
+            ctime: Some(1_200),
+        },
+    ];
+    ShadowLeaf::new(hash_of(9), stamps, vec![hash_of(7)]).unwrap()
+}
+
+#[test]
+fn shadow_leaf_matches_spec() {
+    let mut expected = vec![0x10, 0x01];
+    expected.extend([9u8; 32]);
+    expected.extend([
+        0x03, // entries
+        0x01, 0xd0, 0x0f, // ctime base 1000
+        0xc8, 0x01, 0x03, 0xc3, 0x01, // ino deltas +100, -2, -98
+        0x01, 0x00, 0xc9, 0x01, // ctime deltas 0, none, 200
+        0x01, // subdirectories
+    ]);
+    expected.extend([7u8; 32]);
+    let shadow = sample_shadow();
+    assert_eq!(shadow.encode(), expected);
+    assert_eq!(ShadowLeaf::decode(&expected).unwrap(), shadow);
+
+    let empty = ShadowLeaf::new(hash_of(9), Vec::new(), Vec::new()).unwrap();
+    let mut bytes = vec![0x10, 0x01];
+    bytes.extend([9u8; 32]);
+    bytes.extend([0x00, 0x00]);
+    assert_eq!(empty.encode(), bytes);
+    assert!(ShadowLeaf::new(hash_of(9), Vec::new(), vec![hash_of(1)]).is_err());
+}
+
 /// Frozen ids: they change only if the format or the domains change.
 #[test]
 fn golden_ids() {
@@ -301,6 +343,10 @@ fn golden_ids() {
         (
             sample_blob().id(HashAlgo::Blake3),
             "6d0b82677e7dd7404659ecea201f0151c15776a40d94731a51463b28f3043c51",
+        ),
+        (
+            sample_shadow().id(HashAlgo::Blake3),
+            "f743da92c440cb824260963c02506b2dad8903eb1271a4e8b61361589aa78d57",
         ),
     ];
     for (id, expected) in cases {

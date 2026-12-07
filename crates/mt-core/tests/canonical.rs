@@ -176,6 +176,26 @@ enum Mutation {
     Truncate(usize),
 }
 
+fn shadow() -> impl Strategy<Value = ShadowLeaf> {
+    let stamp = (
+        prop_oneof![Just(0u64), 1000u64..1100, any::<u64>()],
+        prop::option::of(prop_oneof![
+            1_000_000_000i64..1_000_000_100,
+            (i64::MIN + 1)..=i64::MAX
+        ]),
+    )
+        .prop_map(|(ino, ctime)| Stamp { ino, ctime });
+    (
+        hash(),
+        prop::collection::vec(stamp, 0..20),
+        prop::collection::vec(hash(), 0..4),
+    )
+        .prop_map(|(dir, stamps, mut children)| {
+            children.truncate(stamps.len());
+            ShadowLeaf::new(dir, stamps, children).unwrap()
+        })
+}
+
 fn mutations() -> impl Strategy<Value = Vec<Mutation>> {
     let one = prop_oneof![
         (any::<usize>(), any::<u8>()).prop_map(|(at, byte)| Mutation::Set(at, byte)),
@@ -235,11 +255,17 @@ proptest! {
     }
 
     #[test]
+    fn shadow_canonical(shadow in shadow(), mutations in mutations()) {
+        check_canonical(&shadow, &mutations);
+    }
+
+    #[test]
     fn decode_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
         let decoded = [
             DirLeaf::decode(&bytes).map(|o| o.encode()),
             DirNode::decode(&bytes).map(|o| o.encode()),
             Blob::decode(&bytes).map(|o| o.encode()),
+            ShadowLeaf::decode(&bytes).map(|o| o.encode()),
         ];
         for encoded in decoded.into_iter().flatten() {
             prop_assert_eq!(encoded, bytes.clone());

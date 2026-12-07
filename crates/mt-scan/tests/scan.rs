@@ -8,9 +8,9 @@ use mt_scan::{Options, scan};
 
 fn build(store: &Store, root: &Path, options: Options) -> mt_core::Hash {
     let writer = TreeWriter::new(store).unwrap();
-    let (tree, _) = scan(root, options, &writer).unwrap();
+    let output = scan(root, options, &writer, None).unwrap();
     writer.commit().unwrap();
-    tree.hash
+    output.tree.hash
 }
 
 fn changes(store: &Store, a: &mt_core::Hash, b: &mt_core::Hash) -> Vec<(char, String)> {
