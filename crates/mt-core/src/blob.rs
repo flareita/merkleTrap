@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Blobs: metadata values too large or too varied for the palette
 //! (FORMAT.md §8).
 

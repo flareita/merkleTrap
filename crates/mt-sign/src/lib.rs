@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Post-quantum signatures for root records: OpenPGP v6 keys and detached
 //! signatures through rPGP, with the rules of pqp.
 //!

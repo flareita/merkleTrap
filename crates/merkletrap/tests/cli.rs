@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! The command line, end to end: scan, history, sign, verify, tampering.
 
 use std::fs;
@@ -155,6 +158,32 @@ fn remote_scan_over_ssh() {
     assert!(log.contains("sub"));
     let remote_tree = tree(&String::from_utf8_lossy(&remote(&["scan", &spec]).stdout));
     assert_eq!(remote_tree, tree(&local));
+
+    // Another agent binary with the same version is reported.
+    let other = dir.path().join("other-merkletrap");
+    let mut binary = fs::read(env!("CARGO_BIN_EXE_merkletrap")).unwrap();
+    binary.push(0);
+    fs::write(&other, binary).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = merkletrap(
+        &store,
+        &[
+            "scan",
+            &spec,
+            "--ssh",
+            ssh.to_str().unwrap(),
+            "--remote-bin",
+            other.to_str().unwrap(),
+        ],
+    );
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("agent binary changed, same version"),
+        "{stderr}"
+    );
+    let log = ok(&store, &["log", &name]);
+    assert_eq!(log.matches("[agent ").count(), 2, "{log}");
 
     // A missing remote binary is a clear error, not an empty tree.
     let output = merkletrap(

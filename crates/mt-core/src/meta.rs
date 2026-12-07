@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 use crate::codec::{Reader, put_varint};
 use crate::{Error, Hash, Result};
 

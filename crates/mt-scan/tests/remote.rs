@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Scans through the agent protocol give the same trees as local scans.
 //! The agent runs in a thread, connected by pipes.
 
@@ -11,8 +14,8 @@ use mt_cas::{Mode, Store};
 use mt_core::HashAlgo;
 use mt_engine::TreeWriter;
 use mt_scan::{
-    AGENT_PROTOCOL, Base, Error, Hints, Known, Options, Output, RemoteSource, Request, hints,
-    refuse_agent, scan, scan_path, serve_agent,
+    AGENT_PROTOCOL, AgentSelf, Base, Error, Hints, Known, Options, Output, RemoteSource, Request,
+    hints, refuse_agent, scan, scan_path, serve_agent,
 };
 
 struct Fixture {
@@ -54,9 +57,20 @@ fn remote(store: &Store, root: &Path, base: Option<&Base>) -> Output {
     };
     let (agent_in, to_agent) = pipe().unwrap();
     let (from_agent, agent_out) = pipe().unwrap();
-    let agent = std::thread::spawn(move || serve_agent(agent_in, agent_out, "remote"));
+    let agent = std::thread::spawn(move || {
+        let binary = std::env::current_exe().unwrap();
+        let me = AgentSelf {
+            host: "remote",
+            version: "9.9.9",
+            binary: &binary,
+        };
+        serve_agent(agent_in, agent_out, &me)
+    });
     let source = RemoteSource::start(from_agent, to_agent, &request(root), &hints).unwrap();
     assert_eq!(source.host(), "remote");
+    assert_eq!(source.agent().version, "9.9.9");
+    let binary = fs::read(std::env::current_exe().unwrap()).unwrap();
+    assert_eq!(source.agent().binary, HashAlgo::Blake3.content(&binary));
     let output = scan(&source, &writer, base).unwrap();
     source.finish().unwrap();
     agent.join().unwrap().unwrap();
@@ -167,6 +181,8 @@ fn agent_that_stops_fails_the_scan() {
         frame(out, AGENT_PROTOCOL);
         let mut start = vec![10, 1, b'/'];
         start.extend([0, 0]); // started 0, empty host
+        start.extend([1, b'1']); // version "1"
+        start.extend([0u8; 32]); // binary hash
         frame(out, &start);
     });
     assert!(matches!(error, Error::Agent(_)), "{error}");
@@ -178,7 +194,9 @@ fn agent_claiming_unchanged_content_is_refused() {
         let mut sink = Vec::new();
         let _ = input.read_to_end(&mut sink);
         frame(out, AGENT_PROTOCOL);
-        frame(out, &[10, 1, b'/', 0, 0]);
+        let mut start = vec![10, 1, b'/', 0, 0, 1, b'1'];
+        start.extend([0u8; 32]);
+        frame(out, &start);
         // One file "f", size 1, content "unchanged" with no hint given.
         let mut dir = vec![11, 0, 1, 1, b'f', 0];
         dir.extend([0, 0, 0, 0, 0]); // meta

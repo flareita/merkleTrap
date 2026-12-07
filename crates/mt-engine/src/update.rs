@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Incremental copy-on-write update of a tree.
 //!
 //! A [`ChangeSet`] lists entries to put or delete, by path. [`apply`] starts

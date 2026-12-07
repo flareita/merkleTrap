@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Canonical LEB128 varints (FORMAT.md §1), for other crates' framing.
 
 use crate::Result;

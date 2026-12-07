@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Merkle engine: builds directory trees from entries, reads them back and
 //! compares two trees, skipping every subtree whose hash is unchanged.
 //!

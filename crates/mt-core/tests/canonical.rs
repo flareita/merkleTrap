@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Property tests: every valid object round-trips, and the encoding is
 //! canonical: whenever (possibly corrupted) bytes decode, they re-encode to
 //! exactly the same bytes.
@@ -208,9 +211,10 @@ fn record() -> impl Strategy<Value = RootRecord> {
         ),
         (text(), any::<bool>(), any::<[bool; 3]>()),
         prop::collection::vec(prop::collection::vec(any::<u8>(), 1..6), 0..4),
+        prop::option::of((text(), hash())),
     )
         .prop_map(
-            |((target, seq, prev, time, tree), (host, full, flags), exclude)| {
+            |((target, seq, prev, time, tree), (host, full, flags), exclude, agent)| {
                 let target: String = target.into_iter().collect();
                 RootRecord {
                     target: if target.is_empty() {
@@ -240,6 +244,17 @@ fn record() -> impl Strategy<Value = RootRecord> {
                         exclude,
                     }
                     .normalized(),
+                    agent: agent.map(|(version, binary)| {
+                        let version: String = version.into_iter().collect();
+                        AgentId {
+                            version: if version.is_empty() {
+                                "v".into()
+                            } else {
+                                version
+                            },
+                            binary,
+                        }
+                    }),
                 }
             },
         )

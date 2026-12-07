@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 use crate::{Error, Hash, Meta, Name, Result};
 
 /// The type of an entry and the data that goes with it (FORMAT.md §6).

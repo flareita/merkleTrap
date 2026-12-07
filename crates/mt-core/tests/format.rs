@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Byte-exact checks against FORMAT.md, and frozen object ids.
 //! If a test here fails, the on-disk format changed: that needs a new format version.
 
@@ -340,6 +343,10 @@ fn sample_record() -> RootRecord {
             cross_fs: false,
             exclude: vec![b"/e/x".to_vec()],
         },
+        agent: Some(AgentId {
+            version: "1.0".into(),
+            binary: hash_of(7),
+        }),
     }
 }
 
@@ -353,6 +360,9 @@ fn root_record_matches_spec() {
     expected.extend([6u8; 32]);
     expected.extend([0x01, b'h', 0x01, 0x03, 0x01, 0x04]); // host, incremental, flags, 1 exclude
     expected.extend(b"/e/x");
+    expected.extend([0x01, 0x03]); // agent present, version
+    expected.extend(b"1.0");
+    expected.extend([7u8; 32]);
     let record = sample_record();
     assert_eq!(record.encode(), expected);
     assert_eq!(RootRecord::decode(&expected).unwrap(), record);
@@ -363,6 +373,16 @@ fn root_record_matches_spec() {
         ..sample_record()
     };
     assert_eq!(RootRecord::decode(&first.encode()).unwrap(), first);
+    let local = RootRecord {
+        agent: None,
+        ..sample_record()
+    };
+    let encoded = local.encode();
+    assert_eq!(encoded.last(), Some(&0x00), "no agent");
+    assert_eq!(RootRecord::decode(&encoded).unwrap(), local);
+    let mut empty_version = sample_record();
+    empty_version.agent.as_mut().unwrap().version.clear();
+    assert!(empty_version.validate().is_err());
     let mut broken = sample_record();
     broken.prev = None;
     assert!(broken.validate().is_err());
@@ -390,7 +410,7 @@ fn golden_ids() {
         ),
         (
             sample_record().id(HashAlgo::Blake3),
-            "3772482b477e0c16b0516d53d69b21bf0f91c902c29531c3d4401c160e53d32a",
+            "0afaa3b9e31efdd8720d62ef4068f71bb206f0638293c14461cba04fc6470d75",
         ),
         (
             sample_shadow().id(HashAlgo::Blake3),

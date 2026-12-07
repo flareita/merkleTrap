@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Pack and index files (FORMAT.md §10).
 
 use std::collections::HashMap;

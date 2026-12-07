@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! What a scan reads: directory listings from a [`Source`].
 
 use std::collections::HashMap;

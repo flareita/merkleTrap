@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Text output.
 
 use mt_core::{Entry, EntryKind, Meta};

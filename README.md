@@ -2,7 +2,7 @@
 
 Filesystem integrity monitoring with Merkle trees and post-quantum signed roots.
 
-Each scan of a directory, or of a whole filesystem, becomes a Merkle tree of
+Each scan of a directory or of a whole filesystem becomes a Merkle tree of
 everything the filesystem knows about every entry: type, mode, owner, group,
 size, mtime, extended attributes (ACLs, capabilities, SELinux labels), link
 targets, device numbers and the hash of the content. Scans of a target form a
@@ -75,6 +75,11 @@ one with every other command.
   only what changed and streams its listings without waiting for answers.
   Latency barely matters.
 * A remote scan gives the same tree as a local scan of the same directory.
+* Each record keeps the version and the hash of the agent binary that made
+  it. `scan` warns when they change, `log` shows where. A new binary with the
+  same version gets its own warning. This catches accidental or careless
+  changes, not an attacker with root on the server: a replaced agent can
+  report the old hash.
 
 ### Running the agent as root
 
@@ -113,8 +118,8 @@ remote scan.
 
 Records are signed with OpenPGP v6 keys and RFC 9980 algorithms, the format of
 [pqp](https://github.com/flareita/pqp). The secret key can live in the store,
-encrypted with a passphrase, or never touch the store at all: the record of a
-checkpoint is exported, signed with pqp on another machine, and the signature
+encrypted with a passphrase or never touch the store at all: the record of a
+checkpoint is exported, signed with pqp on another machine and the signature
 imported back.
 
 ```sh
@@ -144,9 +149,9 @@ merkletrap checkpoint import web1:/etc N out/record-N.sig
 ## Encrypting the store
 
 The store is plaintext: it holds the names, metadata and hashes of every file
-scanned. Keep it on an encrypted external drive, with a native filesystem.
+scanned. Keep it on an encrypted external drive with a native filesystem.
 
-* **macOS**: a volume made with [ykVera](https://github.com/flareita/ykVera),
+* **macOS**: encrypted dmg or a volume made with [ykVera](https://github.com/flareita/ykVera),
   unlocked with a YubiKey. ykVera does not support Linux yet.
 * **Linux**: LUKS.
 
@@ -177,9 +182,20 @@ the content itself.
 
 * Changes between two scans are not seen as they happen, only their result.
 * An attacker with root on the scanned host can hide from any scan of that
-  host, as from any tool running there.
+  host as from any tool running there.
 * Windows is not supported.
 
 ## License
 
-MIT or Apache-2.0, at your option.
+merkleTrap is written by [flare](https://github.com/flareita).
+
+[Functional Source License 1.1](LICENSE) with Apache 2.0 as future license
+(`FSL-1.1-ALv2`).
+
+* Every use is allowed except a competing use: offering merkleTrap or software
+  with substantially the same functions as a commercial product or service.
+* Internal use, in companies too, is allowed. So are non-commercial education
+  and research.
+* Each version becomes Apache 2.0 two years after its release.
+
+Until then merkleTrap is source-available, not open source.

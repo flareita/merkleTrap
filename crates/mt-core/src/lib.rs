@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Core types of merkletrap: hashes, hashing domains and the canonical binary
 //! encoding of the objects stored in the CAS.
 //!
@@ -27,5 +30,5 @@ pub use hash::{ContentHasher, Domain, Hash, HashAlgo};
 pub use meta::Meta;
 pub use name::Name;
 pub use node::{Agg, ChildRef, DirLeaf, DirNode, FORMAT_VERSION, Object, ObjectType, peek_type};
-pub use record::{RootRecord, ScanMode, ScanOptions};
+pub use record::{AgentId, MAX_AGENT_VERSION, RootRecord, ScanMode, ScanOptions};
 pub use shadow::{ShadowLeaf, Stamp};

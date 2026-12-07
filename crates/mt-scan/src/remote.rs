@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Scans of another host over ssh, like rsync: `merkletrap agent` runs on
 //! the remote host, lists directories and hashes files, and keeps nothing.
 //! Store, shadow, key and signatures stay on this side.
@@ -11,12 +14,12 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use mt_core::HashAlgo;
+use mt_core::{AgentId, Hash, HashAlgo};
 use rayon::prelude::*;
 
 use crate::local::{LocalSource, Options, os_code, path_from_bytes};
@@ -25,7 +28,7 @@ use crate::wire::{In, Out, invalid};
 use crate::{Error, Result};
 
 /// First frame in both directions. Changes with any incompatible change.
-pub const AGENT_PROTOCOL: &[u8] = b"merkletrap agent 1";
+pub const AGENT_PROTOCOL: &[u8] = b"merkletrap agent 2";
 
 const MAX_FRAME: usize = 1 << 30;
 
@@ -84,6 +87,12 @@ fn message(kind: u8) -> Out {
 
 // ---------------------------------------------------------------- agent
 
+/// Plain content hash of a file, read whole.
+fn hash_binary(path: &Path, algo: HashAlgo) -> io::Result<Hash> {
+    let bytes = std::fs::read(path)?;
+    Ok(algo.content(&bytes))
+}
+
 /// Answer a scan request with an error, for a host where the agent does
 /// not run. The request is read to its end, so that the local side is not
 /// left blocked writing its hints.
@@ -102,9 +111,24 @@ pub fn refuse_agent(mut input: impl Read, output: impl Write, why: &str) -> io::
     Ok(())
 }
 
+/// This agent, as it describes itself in its answer.
+pub struct AgentSelf<'a> {
+    /// The name of this host.
+    pub host: &'a str,
+    /// The version of this agent.
+    pub version: &'a str,
+    /// Its executable, hashed with the algorithm of the request
+    /// (`/proc/self/exe` on Linux).
+    pub binary: &'a Path,
+}
+
 /// Serve one scan request: read it from `input`, write the listings to
-/// `output`. `host` names this host in the answer.
-pub fn serve_agent(mut input: impl Read, output: impl Write + Send, host: &str) -> io::Result<()> {
+/// `output`.
+pub fn serve_agent(
+    mut input: impl Read,
+    output: impl Write + Send,
+    me: &AgentSelf<'_>,
+) -> io::Result<()> {
     let output = Mutex::new(BufWriter::with_capacity(1 << 20, output));
     let send = |payload: &[u8]| -> io::Result<()> {
         let mut output = output.lock().expect("output lock");
@@ -169,10 +193,16 @@ pub fn serve_agent(mut input: impl Read, output: impl Write + Send, host: &str) 
         Ok(source) => source,
         Err(error) => return fatal(error.to_string()),
     };
+    let binary = match hash_binary(me.binary, algo) {
+        Ok(hash) => hash,
+        Err(error) => return fatal(format!("cannot hash its own binary: {error}")),
+    };
     let mut start = message(START);
     start.bytes(source.root().as_os_str().as_encoded_bytes());
     start.zvarint(source.started());
-    start.bytes(host.as_bytes());
+    start.bytes(me.host.as_bytes());
+    start.bytes(me.version.as_bytes());
+    start.hash(&binary);
     send(&start.0)?;
 
     let empty = Hints::new();
@@ -271,6 +301,7 @@ pub struct RemoteSource {
     state: Arc<Mutex<State>>,
     root: Vec<u8>,
     host: String,
+    agent: AgentId,
     started: i64,
     child: Option<Child>,
     reader: Option<JoinHandle<()>>,
@@ -364,12 +395,18 @@ impl RemoteSource {
             .map_err(lost)?
             .ok_or_else(|| lost(io::Error::other("the agent closed the connection")))?;
         let mut reader = In(&start);
-        let (root, started, host) = match reader.u8().map_err(lost)? {
+        let (root, started, host, agent) = match reader.u8().map_err(lost)? {
             START => {
                 let root = reader.bytes().map_err(lost)?.to_vec();
                 let started = reader.zvarint().map_err(lost)?;
                 let host = String::from_utf8_lossy(reader.bytes().map_err(lost)?).into_owned();
-                (root, started, host)
+                let version = String::from_utf8_lossy(reader.bytes().map_err(lost)?).into_owned();
+                let binary = reader.hash().map_err(lost)?;
+                reader.finish().map_err(lost)?;
+                if version.is_empty() || version.len() > mt_core::MAX_AGENT_VERSION {
+                    return Err(lost(invalid("agent version")));
+                }
+                (root, started, host, AgentId { version, binary })
             }
             FATAL => {
                 let why = reader.bytes().map_err(lost)?;
@@ -401,6 +438,7 @@ impl RemoteSource {
             state,
             root,
             host,
+            agent,
             started,
             child: None,
             reader: Some(reader),
@@ -415,6 +453,11 @@ impl RemoteSource {
     /// The name the remote host gives itself.
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// The version and binary hash the agent reports.
+    pub fn agent(&self) -> &AgentId {
+        &self.agent
     }
 
     /// Wait for the agent to end, after the scan.

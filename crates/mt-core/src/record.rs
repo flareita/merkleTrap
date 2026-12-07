@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Root records: one per scan of a target, chained by hash (FORMAT.md §12).
 
 use crate::codec::{Reader, put_bytes, put_varint, put_zvarint};
@@ -8,6 +11,17 @@ pub const MAX_TARGET_NAME: usize = 4096;
 pub const MAX_HOST_NAME: usize = 255;
 pub const MAX_EXCLUDE: usize = 4096;
 pub const MAX_EXCLUDES: usize = 4096;
+pub const MAX_AGENT_VERSION: usize = 64;
+
+/// The agent that read a remote target: its version and the hash of its
+/// binary, as it reported them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentId {
+    /// Such as `0.1.0`, UTF-8, 1..=64 bytes.
+    pub version: String,
+    /// Plain content hash of the agent's executable, in the store algorithm.
+    pub binary: Hash,
+}
 
 /// How the scan behind a record was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +73,8 @@ pub struct RootRecord {
     pub host: String,
     pub mode: ScanMode,
     pub options: ScanOptions,
+    /// The agent of a remote scan, None for a local scan.
+    pub agent: Option<AgentId>,
 }
 
 fn algo_code(algo: HashAlgo) -> u8 {
@@ -92,6 +108,11 @@ impl RootRecord {
         if exclude.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(Error::Invalid("excluded paths are not strictly sorted"));
         }
+        if let Some(agent) = &self.agent
+            && (agent.version.is_empty() || agent.version.len() > MAX_AGENT_VERSION)
+        {
+            return Err(Error::Invalid("agent version must be 1..=64 bytes"));
+        }
         Ok(())
     }
 }
@@ -120,6 +141,14 @@ impl Object for RootRecord {
         put_varint(out, options.exclude.len() as u64);
         for path in &options.exclude {
             put_bytes(out, path);
+        }
+        match &self.agent {
+            None => out.push(0),
+            Some(agent) => {
+                out.push(1);
+                put_bytes(out, agent.version.as_bytes());
+                out.extend_from_slice(agent.binary.as_bytes());
+            }
         }
     }
 
@@ -153,6 +182,14 @@ impl Object for RootRecord {
         let exclude = (0..count)
             .map(|_| reader.len_bytes(MAX_EXCLUDE).map(<[u8]>::to_vec))
             .collect::<Result<Vec<_>>>()?;
+        let agent = match reader.u8()? {
+            0 => None,
+            1 => Some(AgentId {
+                version: utf8(reader.len_bytes(MAX_AGENT_VERSION)?)?,
+                binary: reader.hash()?,
+            }),
+            _ => return Err(Error::Invalid("unknown agent marker")),
+        };
         reader.finish()?;
         let record = Self {
             target,
@@ -169,6 +206,7 @@ impl Object for RootRecord {
                 cross_fs: flags & CROSS_FS != 0,
                 exclude,
             },
+            agent,
         };
         record.validate()?;
         Ok(record)

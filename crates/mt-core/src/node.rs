@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Tree nodes (FORMAT.md §3, §4, §6, §7).
 
 use std::collections::{HashMap, HashSet};

@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Restrictions the agent puts on itself before it reads its request
 //! (Linux). Run as root it becomes user nobody and keeps one capability,
 //! CAP_DAC_READ_SEARCH, the right to read every file and directory.

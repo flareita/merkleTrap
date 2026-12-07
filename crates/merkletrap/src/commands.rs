@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! The commands.
 
 use std::path::{Path, PathBuf};
@@ -7,7 +10,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use mt_cas::{Mode, Store};
-use mt_core::{Entry, EntryKind, Hash, HashAlgo, Object, RootRecord, ScanMode, ScanOptions};
+use mt_core::{
+    AgentId, Entry, EntryKind, Hash, HashAlgo, Object, RootRecord, ScanMode, ScanOptions,
+};
 use mt_engine::{TreeReader, TreeWriter, diff};
 use mt_roots::{Head, Registry};
 use mt_sign::{PublicKey, SecretKey, Suite};
@@ -400,7 +405,13 @@ fn options_from_args(args: &OptionArgs, remote: bool) -> Result<ScanOptions> {
 /// Agent side of a remote scan.
 #[cfg(target_os = "linux")]
 pub fn agent() -> Result<()> {
-    mt_scan::serve_agent(std::io::stdin(), std::io::stdout(), &host_name())?;
+    let host = host_name();
+    let me = mt_scan::AgentSelf {
+        host: &host,
+        version: env!("CARGO_PKG_VERSION"),
+        binary: Path::new("/proc/self/exe"),
+    };
+    mt_scan::serve_agent(std::io::stdin(), std::io::stdout(), &me)?;
     Ok(())
 }
 
@@ -454,7 +465,7 @@ fn scan(
 
     let started = Instant::now();
     let writer = TreeWriter::new(store)?;
-    let (output, host) = match &location {
+    let (output, host, agent) = match &location {
         Location::Local(root) => {
             let mut exclude: Vec<PathBuf> =
                 options.exclude.iter().map(|p| path_from_bytes(p)).collect();
@@ -466,7 +477,7 @@ fn scan(
                 exclude,
             };
             let output = mt_scan::scan_path(root, scan_options, &writer, base.as_ref())?;
-            (output, host_name())
+            (output, host_name(), None)
         }
         Location::Remote { login, path, .. } => {
             let hints = match &base {
@@ -483,11 +494,15 @@ fn scan(
             };
             let source = mt_scan::RemoteSource::spawn(remote.command(login)?, &request, &hints)?;
             let output = mt_scan::scan(&source, &writer, base.as_ref())?;
-            let host = source.host().chars().take(255).collect();
+            let host: String = source.host().chars().take(255).collect();
+            let agent = source.agent().clone();
             source.finish()?;
-            (output, host)
+            (output, host, Some(agent))
         }
     };
+    let agent_warning = head
+        .as_ref()
+        .and_then(|head| agent_change(head.record.agent.as_ref(), agent.as_ref()));
     let record = RootRecord {
         target: name.clone(),
         seq: head.as_ref().map_or(0, |head| head.record.seq + 1),
@@ -502,6 +517,7 @@ fn scan(
             ScanMode::Full
         },
         options,
+        agent,
     };
     let record_hash = writer.put(&record)?;
     let committed = writer.commit()?;
@@ -516,6 +532,9 @@ fn scan(
     let (tree, stats) = (&output.tree, &output.stats);
     let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
     println!("target   {name}");
+    if let Some(agent) = &record.agent {
+        println!("agent    {}", describe_agent(agent));
+    }
     println!("record   {} ({})", record.seq, record_hash);
     println!("tree     {}", tree.hash);
     println!(
@@ -557,7 +576,35 @@ fn scan(
         human_bytes(committed.bytes)
     );
     println!("time     {:.2}s", elapsed.as_secs_f64());
+    if let Some(warning) = agent_warning {
+        eprintln!("merkletrap: warning: {warning}");
+    }
     Ok(())
+}
+
+/// Version and the start of the binary hash.
+fn describe_agent(agent: &AgentId) -> String {
+    format!("{} {}", agent.version, &agent.binary.to_hex()[..16])
+}
+
+/// What changed in the agent of a target since its previous record.
+fn agent_change(before: Option<&AgentId>, now: Option<&AgentId>) -> Option<String> {
+    let (before, now) = (before?, now?);
+    if before.version != now.version {
+        Some(format!(
+            "the agent changed version: {} -> {}",
+            describe_agent(before),
+            describe_agent(now)
+        ))
+    } else if before.binary != now.binary {
+        Some(format!(
+            "the agent binary changed, same version: {} -> {}",
+            describe_agent(before),
+            describe_agent(now)
+        ))
+    } else {
+        None
+    }
 }
 
 /// The options when none are given on the command line.
@@ -604,8 +651,18 @@ fn log(store: &Store, target: &str) -> Result<()> {
                 n => format!("{n} changes"),
             },
         };
+        // The agent where it appears or changes.
+        let agent = match (
+            &record.agent,
+            previous.and_then(|p| p.record.agent.as_ref()),
+        ) {
+            (Some(now), before) if before != Some(now) => {
+                format!("  [agent {}]", describe_agent(now))
+            }
+            _ => String::new(),
+        };
         println!(
-            "{:>5}  {}  {}  {:<11}  {}{}",
+            "{:>5}  {}  {}  {:<11}  {}{}{agent}",
             record.seq,
             format_time(record.time, false),
             &record.tree.to_hex()[..16],
@@ -885,4 +942,28 @@ fn ls(store: &Store, tree: &str, inside: Option<&str>) -> Result<()> {
         println!("{}", describe(&entry));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(version: &str, binary: u8) -> AgentId {
+        AgentId {
+            version: version.into(),
+            binary: Hash([binary; 32]),
+        }
+    }
+
+    #[test]
+    fn agent_changes_are_told_apart() {
+        let a = agent("0.1.0", 1);
+        assert_eq!(agent_change(Some(&a), Some(&a)), None);
+        assert_eq!(agent_change(None, Some(&a)), None);
+        assert_eq!(agent_change(Some(&a), None), None);
+        let upgraded = agent_change(Some(&a), Some(&agent("0.2.0", 2))).unwrap();
+        assert!(upgraded.contains("changed version"), "{upgraded}");
+        let replaced = agent_change(Some(&a), Some(&agent("0.1.0", 2))).unwrap();
+        assert!(replaced.contains("same version"), "{replaced}");
+    }
 }

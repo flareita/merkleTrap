@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 use mt_cas::Store;
 use mt_core::{Agg, DirLeaf, DirNode, Entry, EntryKind, Hash, Object, ObjectType, peek_type};
 

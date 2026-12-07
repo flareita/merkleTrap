@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Filesystem scanner.
 //!
 //! A [`Source`] lists directories: [`LocalSource`] reads this host,
@@ -31,7 +34,7 @@ use mt_engine::{Child, DirRef, TreeReader, TreeWriter, apply_dir};
 use rayon::prelude::*;
 
 pub use local::{LocalSource, Options};
-pub use remote::{AGENT_PROTOCOL, RemoteSource, Request, refuse_agent, serve_agent};
+pub use remote::{AGENT_PROTOCOL, AgentSelf, RemoteSource, Request, refuse_agent, serve_agent};
 pub use source::{Content, Hints, Known, Listed, ListedKind, Source, Xattrs};
 
 #[derive(Debug, thiserror::Error)]

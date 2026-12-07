@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Content-defined chunking of large directories (FORMAT.md §9).
 //!
 //! These parameters are part of format v1: changing them changes every root.

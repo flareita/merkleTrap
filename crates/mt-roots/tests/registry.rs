@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 use mt_cas::{Mode, Store};
 use mt_core::{Agg, DirLeaf, Hash, HashAlgo, Object, RootRecord, ScanMode, ScanOptions};
 use mt_roots::Registry;
@@ -35,6 +38,7 @@ fn append(registry: &Registry<'_>, time: i64) -> Hash {
         host: "host".into(),
         mode: ScanMode::Full,
         options: ScanOptions::default(),
+        agent: None,
     };
     let mut writer = store.writer().unwrap();
     writer.put(&record).unwrap();
@@ -136,6 +140,7 @@ fn tampering_is_reported() {
         host: String::new(),
         mode: ScanMode::Full,
         options: ScanOptions::default(),
+        agent: None,
     };
     let mut writer = store.writer().unwrap();
     writer.put(&forged).unwrap();

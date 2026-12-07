@@ -301,9 +301,14 @@ u8 mode              0 full | 1 incremental (shadow used)
 u8 options           bit 0 content hashed, bit 1 xattrs, bit 2 cross filesystems
 varint count         excluded paths, ≤ 4096
 bytes exclude[count] raw canonical paths, 1..=4096 bytes, strictly increasing
+u8 agent             0 local scan | 1 remote scan, followed by:
+  bytes version      version of the agent, UTF-8, 1..=64 bytes
+  hash binary        plain hash of the agent executable (algo), as it reported it
 ```
 
-Options are fixed by the first record of a target.
+Options are fixed by the first record of a target. The agent fields show which
+program read the host. They are reported by the agent itself: a replaced
+agent can report the old ones.
 
 A checkpoint is an OpenPGP v6 detached signature (RFC 9580) over the encoded
 record, type binary, by a post-quantum key (RFC 9980: ML-DSA-65+Ed25519 by
@@ -350,7 +355,7 @@ The shadow is used only if `tree` is the tree of the last record.
 no state. Frames: u32 little-endian payload length (≤ 1 GiB), payload. Integers
 as in §1, `opt` = u8 0 (absent) or 1 followed by the value.
 
-The first frame in each direction is the raw text `merkletrap agent 1`. A
+The first frame in each direction is the raw text `merkletrap agent 2`. A
 different text means an incompatible version.
 
 Local to agent, all sent before reading:
@@ -369,7 +374,8 @@ older than its start (§11). Size and mtime only for files with a content hash.
 Agent to local:
 
 ```
-10 Start      bytes canonical root, zvarint start time (agent clock), bytes host name
+10 Start      bytes canonical root, zvarint start time (agent clock), bytes host name,
+              bytes agent version, hash of the agent executable (/proc/self/exe, algo)
 11 Dir        bytes dir (relative), varint n, entry[n]
 12 DirError   bytes dir, varint OS error code (the directory cannot be listed)
 13 Done

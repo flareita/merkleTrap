@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]

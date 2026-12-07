@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Primitive encoders and a bounds-checked reader (FORMAT.md §1).
 
 use crate::{Error, Hash, Result};

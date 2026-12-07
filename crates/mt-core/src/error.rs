@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 use crate::ObjectType;
 
 /// Errors from decoding an object or building an invalid one.

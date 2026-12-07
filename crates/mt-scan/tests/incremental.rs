@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Incremental scans give the same tree and shadow as full scans, and read
 //! only what changed.
 

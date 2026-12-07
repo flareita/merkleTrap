@@ -1,3 +1,6 @@
+// Copyright 2026 flare
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
 //! Shadow tree: stat cache of a scanned directory (FORMAT.md §11).
 //!
 //! Not part of the tree hash. It tells the next scan which files are
