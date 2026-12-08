@@ -606,12 +606,16 @@ fn special_kind(_: &Metadata) -> EntryKind {
 mod tests {
     use super::*;
 
-    /// A file looked at, then replaced before it is opened.
+    /// A file looked at, then replaced before it is opened. A link keeps
+    /// the first inode in use: ext4 gives a freed inode number to the next
+    /// file at once, and a regular file with the same number is the same
+    /// file to this check (harmless: it is what that path holds).
     fn replaced(replace: impl FnOnce(&Path)) -> io::Error {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         fs::write(&path, b"data").unwrap();
         let seen = fs::symlink_metadata(&path).unwrap();
+        fs::hard_link(&path, dir.path().join("keep")).unwrap();
         fs::remove_file(&path).unwrap();
         replace(&path);
         open_regular(&path, &seen).expect_err("must not open the replacement")
