@@ -55,6 +55,10 @@ pub enum Error {
     Source(String),
     #[error("agent: {0}")]
     Agent(String),
+    /// The agent ended before the scan began: its command (ssh) exited
+    /// with `exit`, if it did. ssh and the agent tell why on stderr.
+    #[error("agent: {reason}")]
+    AgentStart { reason: String, exit: Option<i32> },
 }
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;

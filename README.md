@@ -97,6 +97,8 @@ merkletrap scan /etc --full             # read every file again
 * The options of a target (`--exclude`, `--cross-fs`, `--no-content`,
   `--no-xattrs`) are fixed by its first scan.
 * `--full` ignores the previous scan and hashes every file again.
+* Files the user cannot read are recorded as errors and `scan` warns about
+  them: scan system directories as root.
 * The store itself is never scanned. Kernel filesystems (`/proc`, `/sys`,
   cgroup and the like) are never entered, even with `--cross-fs`.
 
@@ -115,22 +117,26 @@ One store holds them all, each machine with its own `HOST:PATH` targets.
 
 ```sh
 merkletrap scan web1:/etc
-merkletrap scan admin@web1:/ --remote-bin "sudo merkletrap"
+merkletrap scan monitor@web1:/ --exclude /home
 merkletrap scan web1:/srv --ssh "ssh -p 2222 -i ~/.ssh/monitor"
 ```
 
 A remote scan is the everyday check of a server: fast enough to run every
 hour, but the server reports on itself (see [offline scans](#everyday-checks-and-offline-scans)).
 
-`[USER@]HOST:/PATH` runs `ssh [USER@]HOST merkletrap agent` and reads the tree
-through it, as rsync does with `rsync --server`. `--ssh` is rsync's `-e`,
-`--remote-bin` is `--rsync-path`, both also as `MERKLETRAP_SSH` and
-`MERKLETRAP_REMOTE_BIN`. The target is named `HOST:/PATH` and works as a local
-one with every other command.
+`[USER@]HOST:/PATH` runs `ssh [USER@]HOST sudo -n merkletrap agent` and reads
+the tree through it, as rsync does with `rsync --server`. The target is named
+`HOST:/PATH` and works as a local one with every other command.
 
-* The same `merkletrap` binary is installed on the server. Its agent keeps no
-  state and writes nothing there: store, keys and signatures stay on the local
-  side.
+* The same `merkletrap` binary is installed on the server, in the PATH
+  (`/usr/local/bin`). Its agent keeps no state and writes nothing there:
+  store, keys and signatures stay on the local side.
+* The agent runs as root through sudo, allowed as [below](#running-the-agent-as-root).
+  `--no-sudo` runs it as the ssh user: files that user cannot read are
+  recorded as errors, and `scan` warns about them.
+* `--ssh` is rsync's `-e`, `--remote-bin` gives the path of merkletrap when
+  it is not in the PATH on the server, both also as `MERKLETRAP_SSH` and
+  `MERKLETRAP_REMOTE_BIN`.
 * The agent runs on Linux only, where it can confine itself. The local side
   can be Linux or macOS.
 * File content never crosses the network. The agent hashes on the server and
@@ -147,13 +153,15 @@ one with every other command.
 
 ### Running the agent as root
 
-To scan the whole server, allow the monitoring user to run the agent, and only
-the agent, with sudo:
+Allow the monitoring user to run the agent, and only the agent, with sudo,
+with the path of merkletrap on the server:
 
 ```
 # /etc/sudoers.d/merkletrap
 monitor ALL=(root) NOPASSWD: /usr/local/bin/merkletrap agent
 ```
+
+Without the rule `scan` stops with `sudo refused` and the line to add.
 
 **Never allow `merkletrap` with any arguments.** Its other commands write files
 where they are told (`init`, `key generate --secret-out`, `checkpoint export`)

@@ -350,8 +350,8 @@ The shadow is used only if `tree` is the tree of the last record.
 
 ## 14. Agent protocol
 
-`merkletrap scan [USER@]HOST:/PATH` runs `ssh [USER@]HOST merkletrap agent`
-(`--ssh`, `--remote-bin`) and talks to it over stdin and stdout. The agent keeps
+`merkletrap scan [USER@]HOST:/PATH` runs `ssh [USER@]HOST sudo -n merkletrap agent`
+(`--ssh`, `--remote-bin`, `--no-sudo` without `sudo -n`) and talks to it over stdin and stdout. The agent keeps
 no state. Frames: u32 little-endian payload length (≤ 1 GiB), payload. Integers
 as in §1, `opt` = u8 0 (absent) or 1 followed by the value.
 

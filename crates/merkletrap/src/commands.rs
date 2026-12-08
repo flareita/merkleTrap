@@ -65,8 +65,13 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             options,
             ssh,
             remote_bin,
+            no_sudo,
         } => {
-            let remote = Remote { ssh, remote_bin };
+            let remote = Remote {
+                ssh,
+                remote_bin,
+                sudo: !no_sudo,
+            };
             scan(
                 &open(Mode::Write)?,
                 path,
@@ -500,18 +505,49 @@ fn location(given: &str) -> Result<Location> {
 pub struct Remote {
     pub ssh: String,
     pub remote_bin: String,
+    /// Run the agent as root with `sudo -n`.
+    pub sudo: bool,
 }
 
 impl Remote {
+    /// The agent command on the remote host. A --remote-bin that already
+    /// starts with sudo, as before --no-sudo existed, is taken as it is.
+    fn remote_command(&self) -> String {
+        if self.sudo && !self.remote_bin.starts_with("sudo ") {
+            format!("sudo -n {} agent", self.remote_bin)
+        } else {
+            format!("{} agent", self.remote_bin)
+        }
+    }
+
     fn command(&self, login: &str) -> Result<std::process::Command> {
         let mut parts = self.ssh.split_whitespace();
         let program = parts.next().context("empty --ssh")?;
         let mut command = std::process::Command::new(program);
-        command
-            .args(parts)
-            .arg(login)
-            .arg(format!("{} agent", self.remote_bin));
+        command.args(parts).arg(login).arg(self.remote_command());
         Ok(command)
+    }
+
+    /// Why the agent ended before the scan began, from the exit code of
+    /// ssh. Their own messages, on stderr, come above.
+    fn start_failure(&self, host: &str, reason: &str, exit: Option<i32>) -> anyhow::Error {
+        let sudo = self.remote_command().starts_with("sudo ");
+        let bin = &self.remote_bin;
+        match exit {
+            Some(255) => anyhow::anyhow!("cannot reach {host} with ssh (see above)"),
+            Some(127) => anyhow::anyhow!(
+                "{bin} not found on {host}: install merkletrap in the PATH there, \
+                 or give its path with --remote-bin"
+            ),
+            Some(1) if sudo => anyhow::anyhow!(
+                "sudo refused on {host} (see above). Allow the agent there in sudoers, \
+                 with the path of merkletrap on {host}:\n  \
+                 USER ALL=(root) NOPASSWD: /usr/local/bin/merkletrap agent\n\
+                 or scan as the ssh user with --no-sudo"
+            ),
+            Some(code) => anyhow::anyhow!("{reason}: the agent exited with {code} (see above)"),
+            None => anyhow::anyhow!("{reason} (see above)"),
+        }
     }
 }
 
@@ -637,7 +673,17 @@ fn scan(
                 cross_fs: options.cross_fs,
                 exclude: options.exclude.clone(),
             };
-            let source = mt_scan::RemoteSource::spawn(remote.command(login)?, &request, &hints)?;
+            let source =
+                match mt_scan::RemoteSource::spawn(remote.command(login)?, &request, &hints) {
+                    Ok(source) => source,
+                    Err(mt_scan::Error::AgentStart { reason, exit }) => {
+                        let host = login
+                            .rsplit_once('@')
+                            .map_or(login.as_str(), |(_, host)| host);
+                        return Err(remote.start_failure(host, &reason, exit));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
             let output = with_progress(|stats| {
                 Ok(mt_scan::scan_counting(
                     &source,
@@ -731,6 +777,20 @@ fn scan(
             "errors   {} recorded as unreadable",
             plural(errors, "entry", "entries")
         );
+        let unreadable = plural(errors, "entry", "entries");
+        match &location {
+            Location::Remote { .. } if !remote.sudo => eprintln!(
+                "merkletrap: warning: {unreadable} unreadable as the ssh user, \
+                 scan without --no-sudo to read them as root"
+            ),
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            #[cfg(unix)]
+            Location::Local(_) if unsafe { libc::geteuid() } != 0 => eprintln!(
+                "merkletrap: warning: {unreadable} unreadable as a regular user, \
+                 scan as root to read them"
+            ),
+            _ => {}
+        }
     }
     println!(
         "stored   {}, {}",
@@ -764,24 +824,25 @@ fn with_progress<T>(scan: impl FnOnce(Arc<Stats>) -> Result<T>) -> Result<T> {
         let counts = Arc::clone(&stats);
         scope.spawn(move || {
             let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
-            let mut shown = false;
+            let mut text = String::new();
             for spin in ['|', '/', '-', '\\'].into_iter().cycle() {
-                if wait.recv_timeout(Duration::from_millis(200)) != Err(RecvTimeoutError::Timeout) {
+                if wait.recv_timeout(Duration::from_secs(1)) != Err(RecvTimeoutError::Timeout) {
                     break;
                 }
                 let entries = count(&counts.entries);
-                if entries == 0 {
-                    continue;
+                if entries > 0 {
+                    text = format!(
+                        "{}, {} hashed, {}",
+                        plural(entries, "entry", "entries"),
+                        plural(count(&counts.hashed_files), "file", "files"),
+                        human_bytes(count(&counts.hashed_bytes))
+                    );
                 }
-                shown = true;
-                eprint!(
-                    "\r{spin} {}, {} hashed, {}\x1b[K",
-                    plural(entries, "entry", "entries"),
-                    plural(count(&counts.hashed_files), "file", "files"),
-                    human_bytes(count(&counts.hashed_bytes))
-                );
+                if !text.is_empty() {
+                    eprint!("\r{spin} {text}\x1b[K");
+                }
             }
-            if shown {
+            if !text.is_empty() {
                 eprint!("\r\x1b[K");
             }
         });

@@ -327,9 +327,17 @@ impl RemoteSource {
             })?;
         let input = child.stdin.take().expect("piped");
         let output = child.stdout.take().expect("piped");
-        let mut source = Self::start(output, input, request, hints)?;
-        source.child = Some(child);
-        Ok(source)
+        match Self::start(output, input, request, hints) {
+            Ok(mut source) => {
+                source.child = Some(child);
+                Ok(source)
+            }
+            Err(Error::Agent(reason)) => Err(Error::AgentStart {
+                reason,
+                exit: exit_code(&mut child),
+            }),
+            Err(error) => Err(error),
+        }
     }
 
     /// Talk to an agent over the given streams.
@@ -339,11 +347,7 @@ impl RemoteSource {
         request: &Request,
         hints: &[(Vec<u8>, Hints)],
     ) -> Result<Self> {
-        let lost = |error: io::Error| {
-            Error::Agent(format!(
-                "{error} (is merkletrap installed on the remote host, with --remote-bin?)"
-            ))
-        };
+        let lost = |error: io::Error| Error::Agent(error.to_string());
         let mut from_agent = std::io::BufReader::with_capacity(1 << 20, from_agent);
         let mut to_agent = BufWriter::new(to_agent);
         let sent: io::Result<()> = (|| {
@@ -490,6 +494,20 @@ impl Drop for RemoteSource {
             let _ = child.wait();
         }
     }
+}
+
+/// The exit code of a command that closed its output, if it ends soon.
+fn exit_code(child: &mut Child) -> Option<i32> {
+    for _ in 0..100 {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code(),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 fn read_listings(input: &mut impl Read, state: &Mutex<State>) -> Result<(), String> {

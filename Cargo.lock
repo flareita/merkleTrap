@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "merkletrap"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "clap",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "mt-cas"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "memmap2",
  "mt-core",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "mt-core"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "blake3",
  "proptest",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "mt-engine"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "mt-cas",
  "mt-core",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "mt-roots"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "mt-cas",
  "mt-core",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "mt-scan"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "blake3",
  "libc",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "mt-sign"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "pgp",
  "rand 0.8.8",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "mt-watch"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "mt-core",
 ]

@@ -111,13 +111,8 @@ pub enum Command {
             help_heading = "Remote"
         )]
         ssh: String,
-        /// merkletrap on the remote host, with a prefix if needed
-        /// (like rsync --rsync-path), such as "sudo merkletrap".
-        ///
-        /// For sudo, allow only the agent, with its argument, in sudoers:
-        /// `monitor ALL=(root) NOPASSWD: /usr/local/bin/merkletrap agent`.
-        /// Never allow merkletrap with any arguments: its other commands
-        /// write files where they are told.
+        /// merkletrap on the remote host, when it is not in the PATH there
+        /// (like rsync --rsync-path).
         #[arg(
             long,
             env = "MERKLETRAP_REMOTE_BIN",
@@ -125,6 +120,16 @@ pub enum Command {
             help_heading = "Remote"
         )]
         remote_bin: String,
+        /// Run the remote agent as the ssh user, not as root with sudo.
+        /// Files that user cannot read are recorded as errors.
+        ///
+        /// By default the agent runs with `sudo -n`. Allow only the agent,
+        /// with its argument, in sudoers on the remote host:
+        /// `monitor ALL=(root) NOPASSWD: /usr/local/bin/merkletrap agent`.
+        /// Never allow merkletrap with any arguments: its other commands
+        /// write files where they are told.
+        #[arg(long, help_heading = "Remote")]
+        no_sudo: bool,
     },
     /// Serve a remote scan on stdin and stdout (started by scan over ssh).
     #[command(hide = true)]

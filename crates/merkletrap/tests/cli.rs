@@ -134,15 +134,20 @@ fn remote_scan_over_ssh() {
     let data = dir.path().join("data");
     fs::create_dir_all(data.join("sub")).unwrap();
     fs::write(data.join("a"), b"one").unwrap();
-    let ssh = dir.path().join("fake-ssh");
-    fs::write(&ssh, "#!/bin/sh\nshift\nexec sh -c \"$*\"\n").unwrap();
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let ssh = script("fake-ssh", "shift\nexec sh -c \"$*\"");
     let remote = |args: &[&str]| {
         let mut all = vec![
             "--ssh",
             ssh.to_str().unwrap(),
             "--remote-bin",
             env!("CARGO_BIN_EXE_merkletrap"),
+            "--no-sudo",
         ];
         all.splice(0..0, args.iter().copied());
         merkletrap(&store, &all)
@@ -195,6 +200,7 @@ fn remote_scan_over_ssh() {
             ssh.to_str().unwrap(),
             "--remote-bin",
             other.to_str().unwrap(),
+            "--no-sudo",
         ],
     );
     assert!(output.status.success());
@@ -218,10 +224,64 @@ fn remote_scan_over_ssh() {
             ssh.to_str().unwrap(),
             "--remote-bin",
             "/nonexistent",
+            "--no-sudo",
         ],
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("installed on the remote host"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("/nonexistent not found on web1"),
+        "{stderr}"
+    );
+
+    // By default the agent runs with sudo -n: through a stand-in for sudo
+    // that runs it, then one that refuses.
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let sudo_ok = script("bin/sudo", "[ \"$1\" = -n ] && shift\nexec \"$@\"");
+    let ssh_path = script(
+        "fake-ssh-path",
+        &format!("shift\nPATH={}:$PATH exec sh -c \"$*\"", bin.display()),
+    );
+    let with_sudo = |extra: &[&str]| {
+        let mut args = vec![
+            "scan",
+            &spec,
+            "--ssh",
+            ssh_path.to_str().unwrap(),
+            "--remote-bin",
+            env!("CARGO_BIN_EXE_merkletrap"),
+        ];
+        args.extend_from_slice(extra);
+        merkletrap(&store, &args)
+    };
+    let output = with_sudo(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::write(
+        &sudo_ok,
+        "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let output = with_sudo(&[]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("sudo refused on web1"), "{stderr}");
+    assert!(stderr.contains("NOPASSWD"), "{stderr}");
+    assert!(with_sudo(&["--no-sudo"]).status.success());
+
+    // Entries the ssh user cannot read: a warning names --no-sudo.
+    let secret = data.join("secret");
+    fs::write(&secret, b"x").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&secret).is_err() {
+        let output = with_sudo(&["--no-sudo"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("unreadable as the ssh user"), "{stderr}");
+    }
 }
 
 #[test]
