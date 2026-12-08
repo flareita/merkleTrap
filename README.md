@@ -57,6 +57,32 @@ merkletrap verify          # check every chain and signature
 
 `merkletrap help` lists every command, `merkletrap help COMMAND` its options.
 
+## Records and signatures
+
+Each scan appends a record to the chain of its target: the root of the tree,
+the time, the options and the hash of the previous record. Changing any record
+breaks every record after it.
+
+`sign` signs the last record of every target. Through the chain the signature
+covers every earlier record too, so signing now and then protects the whole
+history up to that point. Without signatures, anyone who can write to the
+store could build a new chain with a false history. With them, they also need
+the secret key.
+
+```sh
+merkletrap scan /etc
+merkletrap changes         # read what changed
+merkletrap sign            # all as expected: sign this state
+merkletrap verify --expect-key FINGERPRINT
+```
+
+* A signature also says that someone looked at that state and accepted it.
+* `verify` checks every chain and every signature. Records after the last
+  signed one are reported as unsigned: the chain holds, nobody signed them yet.
+* `sign` uses the secret key in the store, protected by its passphrase. To keep
+  the key away from the store and the scanning machine, sign checkpoints on
+  another machine instead, see [offline signing](#offline-signing-with-pqp).
+
 ## Scan options
 
 ```sh
@@ -170,12 +196,12 @@ merkletrap diff web1:/etc web1-offline:/etc     # what the live host hides
 * With a live scan made when the snapshot was taken, any difference between
   the two points to a host that lies about itself.
 
-## Signing with pqp
+## Offline signing with pqp
 
 Records are signed with OpenPGP v6 keys and RFC 9980 algorithms, the format of
-[pqp](https://github.com/flareita/pqp). The secret key can live in the store,
-encrypted with a passphrase or never touch the store at all: the record of a
-checkpoint is exported, signed with pqp on another machine and the signature
+[pqp](https://github.com/flareita/pqp). Instead of `sign` with the key in the
+store, a checkpoint keeps the secret key on another machine, even one that is
+never online: the record is exported, signed there with pqp and the signature
 imported back.
 
 ```sh
@@ -195,8 +221,9 @@ merkletrap checkpoint import web1:/etc N out/record-N.sig
 * `merkletrap verify --expect-key FINGERPRINT` checks the hash chain of every
   target and every signature against a fingerprint known out of band (or
   `MERKLETRAP_KEY`). Without it, the key found in the store is trusted.
-* Records after the last signed one are reported as unsigned. A signature
-  covers its record and, through the chain, every earlier one.
+* `checkpoint export` writes the last record (`--seq N` for another), its
+  signature if any and the public key. `checkpoint import` checks the
+  signature before adding it.
 * `pqp --verify out/record-N.sig out/record-N.bin` checks a checkpoint
   independently of merkletrap.
 * `init` puts an ML-DSA-65+Ed25519 key in the store. For another suite:
