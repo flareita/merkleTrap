@@ -1189,6 +1189,9 @@ fn sign(
     } else {
         None
     };
+    secret
+        .check_passphrase(passphrase.as_deref())
+        .map_err(|e| anyhow::anyhow!("{e}, nothing signed"))?;
     for (name, head) in work {
         let signature = secret.sign(passphrase.as_deref(), &head.record.encode())?;
         registry.add_signature(&name, head.record.seq, &signature)?;
@@ -1209,7 +1212,20 @@ fn verify(store: &Store, targets: &[String], expected: Option<&str>) -> Result<E
         println!("warning: no --expect-key, the key above is trusted as found in the store");
     }
     let mut good = true;
-    for name in all_or_given(&registry, targets)? {
+    let names = if targets.is_empty() {
+        let (names, problems) = registry.list_targets()?;
+        for problem in problems {
+            good = false;
+            match problem.split_once(": ") {
+                Some((dir, why)) => println!("{dir}: FAILED\n  {why}"),
+                None => println!("{problem}: FAILED"),
+            }
+        }
+        names
+    } else {
+        all_or_given(&registry, targets)?
+    };
+    for name in names {
         let report = registry.verify(&name, expected)?;
         let signed = match report.last_signed() {
             Some(seq) => match report.unsigned() {

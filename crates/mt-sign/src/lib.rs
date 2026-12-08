@@ -28,6 +28,10 @@ pub enum Error {
     Policy(String),
     #[error("bad signature: {0}")]
     Bad(String),
+    #[error("wrong passphrase for the signing key")]
+    Passphrase,
+    #[error("cannot sign: {0}")]
+    Sign(String),
 }
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
@@ -344,6 +348,16 @@ impl SecretKey {
         self.key.primary_key.secret_params().is_encrypted()
     }
 
+    /// Whether `passphrase` unlocks the key, without signing anything.
+    pub fn check_passphrase(&self, passphrase: Option<&str>) -> Result<()> {
+        let password = passphrase.map_or_else(Password::empty, Password::from);
+        self.key
+            .primary_key
+            .unlock(&password, |_, _| Ok(()))
+            .map_err(|_| Error::Passphrase)?
+            .map_err(|e| Error::Sign(e.to_string()))
+    }
+
     pub fn to_armored(&self) -> Result<String> {
         Ok(self.key.to_armored_string(None.into())?)
     }
@@ -354,7 +368,10 @@ impl SecretKey {
         let key = &self.key.primary_key;
         let signature =
             DetachedSignature::sign_binary_data(OsRng, key, &password, key.hash_alg(), data)
-                .map_err(|e| Error::Bad(format!("cannot sign (wrong passphrase?): {e}")))?;
+                .map_err(|e| match self.check_passphrase(passphrase) {
+                    Err(error) => error,
+                    Ok(()) => Error::Sign(e.to_string()),
+                })?;
         let mut out = Vec::new();
         signature.to_writer(&mut out)?;
         Ok(out)
@@ -377,7 +394,15 @@ mod tests {
             public.verify(&signature, b"other"),
             Err(Error::Bad(_))
         ));
-        assert!(key.sign(Some("wrong"), b"record").is_err());
+        assert!(matches!(
+            key.sign(Some("wrong"), b"record"),
+            Err(Error::Passphrase)
+        ));
+        assert!(matches!(
+            key.check_passphrase(Some("wrong")),
+            Err(Error::Passphrase)
+        ));
+        assert!(key.check_passphrase(Some("pw")).is_ok());
 
         // Round trip through armor.
         let public = PublicKey::parse(public.to_armored().unwrap().as_bytes()).unwrap();

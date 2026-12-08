@@ -98,23 +98,47 @@ impl<'s> Registry<'s> {
         target_dir(self.store.algo(), target)
     }
 
-    /// Names of all targets, sorted.
+    /// Names of all targets, sorted. A target directory that cannot be read
+    /// is an error: it must not drop out of `verify` unseen.
     pub fn targets(&self) -> Result<Vec<String>> {
+        let (names, problems) = self.list_targets()?;
+        match problems.into_iter().next() {
+            Some(problem) => Err(Error::Invalid(problem)),
+            None => Ok(names),
+        }
+    }
+
+    /// Names of all targets, sorted, and the target directories that are
+    /// not a valid target. An empty directory (a first scan stopped before
+    /// it wrote anything) is not a target and not a problem.
+    pub fn list_targets(&self) -> Result<(Vec<String>, Vec<String>)> {
         let mut names = Vec::new();
+        let mut problems = Vec::new();
         for dir in self.store.list_files("targets")? {
-            let Some(bytes) = self.store.read_file(&format!("targets/{dir}/target"))? else {
+            let path = format!("targets/{dir}");
+            let Some(bytes) = self.store.read_file(&format!("{path}/target"))? else {
+                if !self.store.list_files(&path)?.is_empty() {
+                    problems.push(format!("{path}: target file missing"));
+                }
                 continue;
             };
             let text = String::from_utf8_lossy(&bytes);
             let mut lines = text.lines();
-            if lines.next() == Some(TARGET_FORMAT)
-                && let Some(name) = lines.next().and_then(|line| line.strip_prefix("name "))
-            {
-                names.push(name.to_owned());
+            let name = (lines.next() == Some(TARGET_FORMAT))
+                .then(|| lines.next()?.strip_prefix("name "))
+                .flatten()
+                .filter(|name| !name.is_empty());
+            match name {
+                None => problems.push(format!("{path}: target file unreadable")),
+                Some(name) if self.dir(name) != path => problems.push(format!(
+                    "{path}: target file names {name}, which belongs in {}",
+                    self.dir(name)
+                )),
+                Some(name) => names.push(name.to_owned()),
             }
         }
         names.sort();
-        Ok(names)
+        Ok((names, problems))
     }
 
     pub fn record(&self, hash: &Hash) -> Result<RootRecord> {
