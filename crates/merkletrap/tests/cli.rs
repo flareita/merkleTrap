@@ -72,6 +72,20 @@ fn scan_sign_verify() {
     let all = merkletrap(&store, &["changes"]);
     assert_eq!(all.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&all.stdout), changes);
+    // Or by the hash of the tree, or its start, as log shows it.
+    let tree = scan
+        .lines()
+        .find_map(|line| line.strip_prefix("tree     "))
+        .unwrap();
+    for given in [tree, &tree[..16]] {
+        let by_tree = merkletrap(&store, &["changes", given]);
+        assert_eq!(String::from_utf8_lossy(&by_tree.stdout), changes);
+    }
+    assert!(
+        !merkletrap(&store, &["changes", "deadbeef00"])
+            .status
+            .success()
+    );
     let history = ok(&store, &["history", "t", "sub/b"]);
     assert!(history.contains("removed"), "{history}");
 
@@ -190,6 +204,8 @@ fn remote_scan_over_ssh() {
     );
     let log = ok(&store, &["log", &name]);
     assert_eq!(log.matches("[agent ").count(), 2, "{log}");
+    assert!(log.starts_with(&format!("{name}\n")), "{log}");
+    assert!(ok(&store, &["log"]).contains(&format!("\n\n{log}")));
 
     // A missing remote binary is a clear error, not an empty tree.
     let output = merkletrap(

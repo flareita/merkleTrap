@@ -131,11 +131,13 @@ pub enum Command {
     Agent,
     /// List the targets.
     Targets,
-    /// List the records of a target.
-    Log { target: String },
+    /// List the records of every target, or of TARGET.
+    Log { target: Option<String> },
     /// Show what the last scan of each target changed.
     ///
     /// With TARGET, only that target, and with SEQ, its record SEQ.
+    /// TARGET can also be the hash of a tree or of a record, or its first
+    /// 8 or more digits, as `log` and `scan` show them.
     Changes {
         target: Option<String>,
         #[arg(requires = "target")]
@@ -297,6 +299,13 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         };
+    }
+    // Output cut short, as by `| head`, ends quietly. Not for scan: it
+    // writes to ssh and must report its end.
+    #[cfg(unix)]
+    if !matches!(cli.command, Command::Scan { .. }) {
+        // SAFETY: still a single thread, nothing else handles SIGPIPE.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
     match commands::run(cli) {
         Ok(code) => code,

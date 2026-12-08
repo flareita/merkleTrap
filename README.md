@@ -252,8 +252,10 @@ merkletrap init
 
 ```sh
 merkletrap targets                      # targets, records, last signature
-merkletrap log web1:/etc                # records of a target
+merkletrap log                          # records of every target
+merkletrap log web1:/etc                # records of one target
 merkletrap changes web1:/etc 12         # what record 12 changed
+merkletrap changes 894725066c5b5994     # the record that brought this tree
 merkletrap history web1:/etc ssh/sshd_config    # every change of one path
 merkletrap ls web1:/etc@12 ssh          # a directory as it was in record 12
 merkletrap diff web1:/etc@3 web1:/etc   # from record 3 to the last

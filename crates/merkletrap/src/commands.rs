@@ -74,11 +74,24 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Agent => unreachable!("handled without a store"),
         Command::Targets => targets(&open(Mode::Read)?)?,
-        Command::Log { target } => log(&open(Mode::Read)?, &target)?,
+        Command::Log { target } => match target {
+            Some(target) => log(&open(Mode::Read)?, &target)?,
+            None => log_all(&open(Mode::Read)?)?,
+        },
         Command::Changes { target, seq } => {
             let store = open(Mode::Read)?;
             return match target {
-                Some(target) => changes(&store, &target, seq),
+                Some(target) => {
+                    let registry = Registry::new(&store);
+                    if seq.is_none()
+                        && is_hash_prefix(&target)
+                        && target_name(&registry, &target).is_err()
+                    {
+                        changes_of_hash(&store, &target)
+                    } else {
+                        changes(&store, &target, seq)
+                    }
+                }
                 None => all_changes(&store),
             };
         }
@@ -761,9 +774,37 @@ fn targets(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// The targets that have records, for commands run on all of them.
+fn targets_with_records(registry: &Registry<'_>) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for name in registry.targets()? {
+        if registry.head(&name)?.is_some() {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        println!("no targets yet: merkletrap scan DIR");
+    }
+    Ok(names)
+}
+
+fn log_all(store: &Store) -> Result<()> {
+    for (i, name) in targets_with_records(&Registry::new(store))?
+        .iter()
+        .enumerate()
+    {
+        if i > 0 {
+            println!();
+        }
+        log(store, name)?;
+    }
+    Ok(())
+}
+
 fn log(store: &Store, target: &str) -> Result<()> {
     let registry = Registry::new(store);
-    let (_, chain) = chain(&registry, target)?;
+    let (name, chain) = chain(&registry, target)?;
+    println!("{name}");
     let signed = registry.signed_seqs(&chain[0].record.target)?;
     let mut previous: Option<&Head> = None;
     for head in &chain {
@@ -836,18 +877,45 @@ fn changes(store: &Store, target: &str, seq: Option<u64>) -> Result<ExitCode> {
     })
 }
 
-/// The changes of the last record of every target.
-fn all_changes(store: &Store) -> Result<ExitCode> {
+/// 8 to 64 hex digits: the start of a tree or record hash.
+fn is_hash_prefix(given: &str) -> bool {
+    (8..=64).contains(&given.len()) && given.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The changes of the records with this record hash, or that bring a tree
+/// with this hash (a tree can come back, as after a revert).
+fn changes_of_hash(store: &Store, prefix: &str) -> Result<ExitCode> {
+    let prefix = prefix.to_ascii_lowercase();
     let registry = Registry::new(store);
-    let mut names = Vec::new();
+    let mut found = Vec::new();
     for name in registry.targets()? {
-        if registry.head(&name)?.is_some() {
-            names.push(name);
+        let chain = registry.chain(&name)?;
+        for (seq, head) in chain.iter().enumerate() {
+            let brings_tree = head.record.tree.to_hex().starts_with(&prefix)
+                && (seq == 0 || chain[seq - 1].record.tree != head.record.tree);
+            if brings_tree || head.hash.to_hex().starts_with(&prefix) {
+                found.push((name.clone(), seq as u64));
+            }
         }
     }
-    if names.is_empty() {
-        println!("no targets yet: merkletrap scan DIR");
+    if found.is_empty() {
+        bail!("no target, tree or record {prefix} (see: merkletrap log)");
     }
+    let mut code = ExitCode::SUCCESS;
+    for (i, (name, seq)) in found.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        if changes(store, name, Some(*seq))? != ExitCode::SUCCESS {
+            code = ExitCode::from(1);
+        }
+    }
+    Ok(code)
+}
+
+/// The changes of the last record of every target.
+fn all_changes(store: &Store) -> Result<ExitCode> {
+    let names = targets_with_records(&Registry::new(store))?;
     let mut code = ExitCode::SUCCESS;
     for (i, name) in names.iter().enumerate() {
         if i > 0 {
