@@ -4,10 +4,11 @@
 Run on macOS from anywhere:  python3 script/release.py
 Needs: rustup, cargo-zigbuild with zig (Linux targets), 7zz or 7z.
 
-Archives go to dist/, named merkletrap-VERSION-TARGET.7z. Older archives
-and builds of other targets are deleted.
+Archives go to dist/, named merkletrap-VERSION-TARGET.7z, with SHA256SUMS.
+Older archives and builds of other targets are deleted.
 """
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -95,9 +96,15 @@ def main():
                        cwd=DIST, check=True)
         shutil.rmtree(stage)
 
+    archives = sorted(DIST.glob("*.7z"))
+    sums = DIST / "SHA256SUMS"
+    sums.write_text("".join(f"{hashlib.sha256(a.read_bytes()).hexdigest()}  {a.name}\n" for a in archives))
+
     print(f"\n{NAME} {ver}")
-    for archive in sorted(DIST.glob("*.7z")):
+    for archive in archives:
         print(f"  {archive.relative_to(ROOT)}  {archive.stat().st_size / 1e6:.1f} MB")
+    print(f"  {sums.relative_to(ROOT)}")
+    print(f"\npublish:  gh release create v{ver} dist/*.7z dist/SHA256SUMS")
 
 
 if __name__ == "__main__":

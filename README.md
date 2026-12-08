@@ -24,7 +24,21 @@ and a forged or rewritten history fails verification.
 
 The format of the store and of the agent protocol is in [FORMAT.md](FORMAT.md).
 
-## Build
+## Install
+
+Binaries for macOS (Apple Silicon, Intel) and Linux (x86-64, arm64, static)
+are on the [releases page](https://github.com/flareita/merkleTrap/releases),
+with `SHA256SUMS`:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing    # macOS: shasum -a 256 -c ...
+cp merkletrap /usr/local/bin/
+```
+
+* macOS blocks a binary downloaded with a browser, as it is not notarized by
+  Apple: `xattr -d com.apple.quarantine merkletrap`.
+
+From source:
 
 ```sh
 cargo build --release      # Rust 1.89 or newer
