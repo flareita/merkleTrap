@@ -15,6 +15,7 @@ and a forged or rewritten history fails verification.
 * Fast. A scan reuses everything that did not change: an unchanged `/usr`
   (50,000 files) takes 0.13 s, a full rehash 2 s.
 * Remote Linux servers are scanned over ssh, like rsync, the store stays local.
+  Disks of other machines are scanned offline, mounted read-only.
 * Signatures are OpenPGP v6 with RFC 9980 algorithms (ML-DSA-65+Ed25519 by
   default), compatible with [pqp](https://github.com/flareita/pqp).
 * Linux and macOS. Windows is not supported.
@@ -28,25 +29,45 @@ cargo build --release      # Rust 1.89 or newer
 cp target/release/merkletrap /usr/local/bin/
 ```
 
-## Quick start
+## Everyday use
 
 ```sh
-export MERKLETRAP_STORE=/Volumes/mtstore/store    # or --store
-merkletrap init
-merkletrap key generate --uid 'merkleTrap <me@example.com>'
-merkletrap scan /etc
+merkletrap init            # store in ~/.merkletrap and its signing key
+merkletrap scan /etc       # first scan of a target
 # later
-merkletrap scan /etc            # prints the number of changes
-merkletrap changes HOST:/etc    # what changed in the last scan
-merkletrap sign                 # sign the last record of every target
-merkletrap verify --expect-key FINGERPRINT
+merkletrap scan /etc       # prints the number of changes
+merkletrap changes         # what the last scan of each target changed
+merkletrap sign            # sign the last record of every target
+merkletrap verify          # check every chain and signature
 ```
 
-* A target is named `HOST:PATH` by default (`--name` to choose). On the
-  command line the path alone, such as `/etc`, is enough when one host has it.
-* The options of a target (`--no-content`, `--no-xattrs`, `--cross-fs`,
-  `--exclude`) are fixed by its first scan.
-* `--full` ignores the previous scan and reads every file again.
+* `init` asks for the store directory, `~/.merkletrap` by default, and the
+  passphrase of the new key. The fingerprint it prints goes somewhere safe:
+  `verify --expect-key FINGERPRINT` checks the store key against it.
+* Every command uses `~/.merkletrap` unless `MERKLETRAP_STORE` or `--store`
+  names another store. For a store elsewhere, such as on an external drive,
+  `init` prints the `export MERKLETRAP_STORE=...` line for the shell profile.
+* To run `init` without questions: `--store DIR` (or `MERKLETRAP_STORE`) and
+  `--passphrase-file FILE` (or `MERKLETRAP_PASSPHRASE`). Without a terminal it
+  takes `~/.merkletrap` and does not ask.
+* `scan web1:/etc` scans a Linux server over ssh, see below.
+* `changes` exits with 1 when something changed, for scripts and cron.
+* A target is named `HOST:PATH`. On the command line the path alone, such as
+  `/etc`, is enough when one host has it.
+
+`merkletrap help` lists every command, `merkletrap help COMMAND` its options.
+
+## Scan options
+
+```sh
+merkletrap scan / --exclude /home --exclude /var/cache
+merkletrap scan /srv --name www         # choose the target name
+merkletrap scan /etc --full             # read every file again
+```
+
+* The options of a target (`--exclude`, `--cross-fs`, `--no-content`,
+  `--no-xattrs`) are fixed by its first scan.
+* `--full` ignores the previous scan and hashes every file again.
 * The store itself is never scanned. Kernel filesystems (`/proc`, `/sys`,
   cgroup and the like) are never entered, even with `--cross-fs`.
 
@@ -57,6 +78,9 @@ merkletrap scan web1:/etc
 merkletrap scan admin@web1:/ --remote-bin "sudo merkletrap"
 merkletrap scan web1:/srv --ssh "ssh -p 2222 -i ~/.ssh/monitor"
 ```
+
+A remote scan is the everyday check of a server: fast enough to run every
+hour, but the server reports on itself (see [offline scans](#everyday-checks-and-offline-scans)).
 
 `[USER@]HOST:/PATH` runs `ssh [USER@]HOST merkletrap agent` and reads the tree
 through it, as rsync does with `rsync --server`. `--ssh` is rsync's `-e`,
@@ -114,6 +138,38 @@ any agent: the signatures protect the history, not the honesty of the host.
 `trusted.*` extended attributes need `CAP_SYS_ADMIN` and are not recorded by a
 remote scan.
 
+## Everyday checks and offline scans
+
+A scan of a running system, local or remote, asks that system about itself.
+It catches mistakes, careless changes and most intrusions, quickly and as
+often as needed: this is the everyday check. An attacker with root on the
+host can lie to it, by changing the kernel, the agent or the files it reads.
+
+For a check that does not trust the host, scan its disk while it is not
+running, from another machine:
+
+* **Snapshot**: take a snapshot of the disk (LVM, ZFS, Btrfs, a VM or cloud
+  volume), attach it to a trusted machine and mount it read-only.
+* **Removable boot**: boot the host from a trusted USB system and scan its
+  disk from there, with the store on another USB drive.
+
+```sh
+mount -o ro,noload,nodev,nosuid,noexec /dev/mapper/web1-snap /mnt/web1
+merkletrap scan /mnt/web1/etc --name web1-offline:/etc
+merkletrap diff web1:/etc web1-offline:/etc     # what the live host hides
+```
+
+* `noload` (ext4) or `norecovery` (XFS) skips the journal replay, which would
+  write to the disk.
+* Keep the offline scans in a target of their own: they form their own chain,
+  and `diff` against the everyday target shows what the running host reported
+  differently. The trees do not depend on inode numbers or ctime, so a mounted
+  copy gives the same tree as the live filesystem.
+* Owners are recorded as numbers, so the user database of the scanning
+  machine does not matter.
+* With a live scan made when the snapshot was taken, any difference between
+  the two points to a host that lies about itself.
+
 ## Signing with pqp
 
 Records are signed with OpenPGP v6 keys and RFC 9980 algorithms, the format of
@@ -127,6 +183,7 @@ imported back.
 pqp --quick-generate-key 'merkleTrap <me@example.com>'
 pqp -a --export me@example.com -o monitor.asc
 # once, on the monitoring side
+merkletrap init --no-key
 merkletrap key import monitor.asc
 
 # for each checkpoint
@@ -142,9 +199,9 @@ merkletrap checkpoint import web1:/etc N out/record-N.sig
   covers its record and, through the chain, every earlier one.
 * `pqp --verify out/record-N.sig out/record-N.bin` checks a checkpoint
   independently of merkletrap.
-* With the key in the store: `merkletrap key generate`, then `merkletrap sign`.
-  `--suite` selects ML-DSA-87+Ed448 or SLH-DSA, keys made with pqp can be
-  imported with `key import --secret`.
+* `init` puts an ML-DSA-65+Ed25519 key in the store. For another suite:
+  `init --no-key`, then `key generate --suite` (ML-DSA-87+Ed448 or SLH-DSA).
+  Keys made with pqp can be imported with `key import --secret`.
 
 ## Encrypting the store
 
@@ -182,7 +239,7 @@ the content itself.
 
 * Changes between two scans are not seen as they happen, only their result.
 * An attacker with root on the scanned host can hide from any scan of that
-  host as from any tool running there.
+  host as from any tool running there. Offline scans do not have this limit.
 * Windows is not supported.
 
 ## License

@@ -20,18 +20,36 @@ use mt_sign::{PublicKey, SecretKey, Suite};
 use crate::show::{describe, field_changes, format_time, human_bytes, print_change};
 use crate::{CheckpointCommand, Cli, Command, KeyCommand, OptionArgs, PassphraseArgs};
 
+/// ~/.merkletrap, the store used when none is given.
+fn default_store() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    Some(PathBuf::from(home).join(".merkletrap"))
+}
+
 pub fn run(cli: Cli) -> Result<ExitCode> {
-    let path = cli
-        .store
-        .as_deref()
-        .context("no store: use --store DIR or set MERKLETRAP_STORE")?;
-    let open = |mode| Store::open(path, mode).with_context(|| format!("store {}", path.display()));
-    match cli.command {
-        Command::Init { hash } => {
-            let algo = HashAlgo::parse(&hash).expect("checked by clap");
-            Store::init(path, algo)?;
-            println!("initialized store {} ({})", path.display(), algo.name());
+    let command = match cli.command {
+        Command::Init {
+            no_key,
+            hash,
+            passphrase,
+        } => return init(cli.store, no_key, &hash, passphrase),
+        other => other,
+    };
+    let path = &match cli.store {
+        Some(path) => path,
+        None => default_store().context("no store: use --store DIR or set MERKLETRAP_STORE")?,
+    };
+    let open = |mode| {
+        if !path.exists() {
+            bail!(
+                "no store at {} (merkletrap init creates it, --store or MERKLETRAP_STORE to use another)",
+                path.display()
+            );
         }
+        Store::open(path, mode).with_context(|| format!("store {}", path.display()))
+    };
+    match command {
+        Command::Init { .. } => unreachable!("handled above"),
         Command::Key(command) => key(&open(Mode::Write)?, command)?,
         Command::Scan {
             path: target,
@@ -55,7 +73,13 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Command::Agent => unreachable!("handled without a store"),
         Command::Targets => targets(&open(Mode::Read)?)?,
         Command::Log { target } => log(&open(Mode::Read)?, &target)?,
-        Command::Changes { target, seq } => return changes(&open(Mode::Read)?, &target, seq),
+        Command::Changes { target, seq } => {
+            let store = open(Mode::Read)?;
+            return match target {
+                Some(target) => changes(&store, &target, seq),
+                None => all_changes(&store),
+            };
+        }
         Command::History { target, path } => history(&open(Mode::Read)?, &target, &path)?,
         Command::Sign {
             targets,
@@ -94,6 +118,87 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------- init
+
+/// Create the store and its key. Without --store or MERKLETRAP_STORE, asks
+/// for the directory on a terminal, else takes ~/.merkletrap.
+fn init(
+    given: Option<PathBuf>,
+    no_key: bool,
+    hash: &str,
+    passphrase: PassphraseArgs,
+) -> Result<ExitCode> {
+    use std::io::IsTerminal;
+    let default = default_store();
+    let path = match given {
+        Some(path) => path,
+        None if std::io::stdin().is_terminal() => ask_store(default.as_deref())?,
+        None => default
+            .clone()
+            .context("no store: use --store DIR or set MERKLETRAP_STORE")?,
+    };
+    let algo = HashAlgo::parse(hash).expect("checked by clap");
+    Store::init(&path, algo)?;
+    println!("initialized store {} ({})", path.display(), algo.name());
+    if !no_key {
+        let store = Store::open(&path, Mode::Write)?;
+        let generate = KeyCommand::Generate {
+            uid: None,
+            suite: "ml-dsa-65+ed25519".to_owned(),
+            secret_out: None,
+            replace: false,
+            passphrase,
+        };
+        key(&store, generate).context("the store exists without a key: merkletrap key generate")?;
+    }
+    let in_env = std::env::var_os("MERKLETRAP_STORE").is_some_and(|env| path == Path::new(&env));
+    if default.as_ref() != Some(&path) && !in_env {
+        println!(
+            "the other commands look for the store in ~/.merkletrap, add to your shell profile:"
+        );
+        println!("  export MERKLETRAP_STORE={}", shell_quote(&path));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Ask for the store directory, the default if the answer is empty.
+fn ask_store(default: Option<&Path>) -> Result<PathBuf> {
+    use std::io::Write;
+    match default {
+        Some(default) => eprint!("Store directory [{}]: ", default.display()),
+        None => eprint!("Store directory: "),
+    }
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading the store directory")?;
+    let answer = line.trim();
+    if answer.is_empty() {
+        return default
+            .map(Path::to_path_buf)
+            .context("no store directory given");
+    }
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    let path = match answer.strip_prefix('~') {
+        Some("") => home().context("HOME is not set")?,
+        Some(rest) if rest.starts_with('/') => home().context("HOME is not set")?.join(&rest[1..]),
+        _ => PathBuf::from(answer),
+    };
+    Ok(std::path::absolute(path)?)
+}
+
+/// A path as one shell word.
+fn shell_quote(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -710,6 +815,30 @@ fn changes(store: &Store, target: &str, seq: Option<u64>) -> Result<ExitCode> {
     } else {
         ExitCode::from(1)
     })
+}
+
+/// The changes of the last record of every target.
+fn all_changes(store: &Store) -> Result<ExitCode> {
+    let registry = Registry::new(store);
+    let mut names = Vec::new();
+    for name in registry.targets()? {
+        if registry.head(&name)?.is_some() {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        println!("no targets yet: merkletrap scan DIR");
+    }
+    let mut code = ExitCode::SUCCESS;
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        if changes(store, name, None)? != ExitCode::SUCCESS {
+            code = ExitCode::from(1);
+        }
+    }
+    Ok(code)
 }
 
 fn history(store: &Store, target: &str, path: &str) -> Result<()> {

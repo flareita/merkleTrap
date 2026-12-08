@@ -38,8 +38,7 @@ fn scan_sign_verify() {
     fs::write(data.join("sub/b"), b"two").unwrap();
     let data_arg = data.to_str().unwrap();
 
-    ok(&store, &["init"]);
-    let key = ok(&store, &["key", "generate", "--uid", "test"]);
+    let key = ok(&store, &["init"]);
     let fingerprint = key
         .lines()
         .find_map(|line| line.strip_prefix("fingerprint "))
@@ -66,6 +65,10 @@ fn scan_sign_verify() {
     let changes = String::from_utf8_lossy(&changes.stdout);
     assert!(changes.contains("M a  content:"), "{changes}");
     assert!(changes.contains("D sub/b"), "{changes}");
+    // Without a target, the last scan of every target.
+    let all = merkletrap(&store, &["changes"]);
+    assert_eq!(all.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&all.stdout), changes);
     let history = ok(&store, &["history", "t", "sub/b"]);
     assert!(history.contains("removed"), "{history}");
 
@@ -129,7 +132,7 @@ fn remote_scan_over_ssh() {
     let spec = format!("admin@web1:{}/", data.display());
     let name = format!("web1:{}", data.display());
 
-    ok(&store, &["init"]);
+    ok(&store, &["init", "--no-key"]);
     let output = remote(&["scan", &spec]);
     assert!(
         output.status.success(),
@@ -199,4 +202,32 @@ fn remote_scan_over_ssh() {
     );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("installed on the remote host"));
+}
+
+#[test]
+fn default_store_in_home() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_merkletrap"))
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("MERKLETRAP_STORE")
+            .output()
+            .unwrap()
+    };
+    let missing = run(&["targets"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("merkletrap init"));
+    assert!(run(&["init", "--no-key"]).status.success());
+    assert!(home.path().join(".merkletrap/config").exists());
+    assert!(run(&["targets"]).status.success());
+
+    // Another directory: init says how to find it again.
+    let other = home.path().join("usb store");
+    let init = run(&["init", "--no-key", "--store", other.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&init.stdout);
+    assert!(
+        stdout.contains(&format!("export MERKLETRAP_STORE='{}'", other.display())),
+        "{stdout}"
+    );
 }

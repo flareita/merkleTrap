@@ -13,13 +13,45 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
+/// The command list of `merkletrap --help`: everyday commands first.
+const HELP: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Everyday commands:
+  init       Create the store (default ~/.merkletrap) and its signing key
+  scan       Scan a directory, here or on [USER@]HOST:/PATH over ssh
+  changes    Show what the last scan of each target changed
+  sign       Sign the last record of every target
+  verify     Check the chains and signatures of every target
+
+Reading the history:
+  targets    List the targets
+  log        List the records of a target
+  history    Show every change of one path
+  ls         List a directory as it was in a record
+  diff       Show what changed from one tree to another
+
+Advanced commands:
+  key        Generate, import or show the signing key
+  checkpoint Move checkpoints to and from an offline signer
+  stats      Store statistics
+  help       Print the help of a command
+
+Options:
+{options}
+
+  merkletrap help COMMAND, or merkletrap COMMAND --help, for its options.
+";
+
 #[derive(Parser)]
 #[command(
     version,
-    about = "Filesystem integrity monitoring with Merkle trees and post-quantum signed roots"
+    about = "Filesystem integrity monitoring with Merkle trees and post-quantum signed roots",
+    help_template = HELP
 )]
 pub struct Cli {
-    /// Store directory.
+    /// Store directory. Default: ~/.merkletrap.
     #[arg(long, env = "MERKLETRAP_STORE", global = true)]
     store: Option<PathBuf>,
     #[command(subcommand)]
@@ -28,10 +60,22 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Create a new store.
+    /// Create the store (default ~/.merkletrap) and its signing key.
+    ///
+    /// Asks for the store directory, unless --store or MERKLETRAP_STORE gives
+    /// it or stdin is not a terminal (then ~/.merkletrap). The passphrase
+    /// comes from --passphrase-file or MERKLETRAP_PASSPHRASE without asking.
     Init {
-        #[arg(long, default_value = "blake3", value_parser = ["blake3", "sha3-256"])]
+        /// Do not generate a key: import one later, or sign offline
+        /// with pqp (see key and checkpoint).
+        #[arg(long)]
+        no_key: bool,
+        /// Hash of the store objects.
+        #[arg(long, default_value = "blake3", value_parser = ["blake3", "sha3-256"],
+              help_heading = "Advanced")]
         hash: String,
+        #[command(flatten)]
+        passphrase: PassphraseArgs,
     },
     /// Manage the signing key of the store.
     #[command(subcommand)]
@@ -42,26 +86,41 @@ pub enum Command {
     /// over ssh by `merkletrap agent` installed there, like rsync.
     /// Starts from the last scan of the target: files whose inode, ctime,
     /// size and mtime did not change are not read again.
+    ///
+    /// A running system reports on itself, a remote one too: fine for
+    /// everyday checks, not against root on that host. For that, scan its
+    /// disk offline, mounted read-only on another machine.
     Scan {
         path: String,
         /// Target name. Default: HOST:PATH.
-        #[arg(long)]
+        #[arg(long, help_heading = "Advanced")]
         name: Option<String>,
         /// Ignore the last scan: read and hash everything.
-        #[arg(long)]
+        #[arg(long, help_heading = "Advanced")]
         full: bool,
         #[command(flatten)]
         options: OptionArgs,
         /// Command that runs ssh, with its options (like rsync -e).
-        #[arg(long, env = "MERKLETRAP_SSH", default_value = "ssh")]
+        #[arg(
+            long,
+            env = "MERKLETRAP_SSH",
+            default_value = "ssh",
+            help_heading = "Remote"
+        )]
         ssh: String,
         /// merkletrap on the remote host, with a prefix if needed
-        /// (like rsync --rsync-path), such as "sudo merkletrap". For sudo,
-        /// allow only the agent, with its argument, in sudoers:
+        /// (like rsync --rsync-path), such as "sudo merkletrap".
+        ///
+        /// For sudo, allow only the agent, with its argument, in sudoers:
         /// `monitor ALL=(root) NOPASSWD: /usr/local/bin/merkletrap agent`.
         /// Never allow merkletrap with any arguments: its other commands
         /// write files where they are told.
-        #[arg(long, env = "MERKLETRAP_REMOTE_BIN", default_value = "merkletrap")]
+        #[arg(
+            long,
+            env = "MERKLETRAP_REMOTE_BIN",
+            default_value = "merkletrap",
+            help_heading = "Remote"
+        )]
         remote_bin: String,
     },
     /// Serve a remote scan on stdin and stdout (started by scan over ssh).
@@ -71,8 +130,14 @@ pub enum Command {
     Targets,
     /// List the records of a target.
     Log { target: String },
-    /// Show what changed in one record of a target (default: the last).
-    Changes { target: String, seq: Option<u64> },
+    /// Show what the last scan of each target changed.
+    ///
+    /// With TARGET, only that target, and with SEQ, its record SEQ.
+    Changes {
+        target: Option<String>,
+        #[arg(requires = "target")]
+        seq: Option<u64>,
+    },
     /// Show every change of one path across the records of a target.
     History {
         target: String,
@@ -165,20 +230,22 @@ pub enum CheckpointCommand {
     },
 }
 
+/// Fixed by the first scan of a target.
 #[derive(Args, Clone)]
+#[command(next_help_heading = "Target options (fixed by its first scan)")]
 pub struct OptionArgs {
+    /// Leave out a path and everything below it (absolute for a remote scan).
+    #[arg(long)]
+    exclude: Vec<String>,
+    /// Descend into other filesystems.
+    #[arg(long)]
+    cross_fs: bool,
     /// Record metadata only, do not hash file content.
     #[arg(long)]
     no_content: bool,
     /// Do not record extended attributes.
     #[arg(long)]
     no_xattrs: bool,
-    /// Descend into other filesystems.
-    #[arg(long)]
-    cross_fs: bool,
-    /// Leave out a path and everything below it (absolute for a remote scan).
-    #[arg(long)]
-    exclude: Vec<String>,
 }
 
 #[derive(Args, Clone)]
