@@ -1251,13 +1251,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mt-watch"
-version = "0.9.6"
-dependencies = [
- "mt-core",
-]
-
-[[package]]
 name = "nom"
 version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

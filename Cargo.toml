@@ -13,7 +13,6 @@ mt-core = { path = "crates/mt-core" }
 mt-cas = { path = "crates/mt-cas" }
 mt-engine = { path = "crates/mt-engine" }
 mt-scan = { path = "crates/mt-scan" }
-mt-watch = { path = "crates/mt-watch" }
 mt-roots = { path = "crates/mt-roots" }
 mt-sign = { path = "crates/mt-sign" }
 # Same version as pqp; update both together.

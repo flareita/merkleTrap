@@ -8,10 +8,14 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn merkletrap(store: &Path, args: &[&str]) -> Output {
+    merkletrap_with(store, args, "secret")
+}
+
+fn merkletrap_with(store: &Path, args: &[&str], passphrase: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_merkletrap"))
         .args(args)
         .env("MERKLETRAP_STORE", store)
-        .env("MERKLETRAP_PASSPHRASE", "secret")
+        .env("MERKLETRAP_PASSPHRASE", passphrase)
         .env_remove("MERKLETRAP_KEY")
         .output()
         .unwrap()
@@ -89,6 +93,32 @@ fn scan_sign_verify() {
     );
     let history = ok(&store, &["history", "t", "sub/b"]);
     assert!(history.contains("removed"), "{history}");
+
+    // Reading the history.
+    let targets = ok(&store, &["targets"]);
+    assert!(
+        targets.contains("t  records 2") && targets.contains("signed never"),
+        "{targets}"
+    );
+    let before = ok(&store, &["ls", "t@0", "sub"]);
+    assert!(before.contains(" b"), "{before}");
+    let now = ok(&store, &["ls", "t"]);
+    assert!(now.contains(" a") && now.contains(" sub"), "{now}");
+    assert!(!ok(&store, &["ls", "t", "sub"]).contains(" b"));
+    let diff = merkletrap(&store, &["diff", "t@0", "t"]);
+    assert_eq!(diff.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&diff.stdout),
+        changes.split_once('\n').unwrap().1
+    );
+    let same = merkletrap(&store, &["diff", "t@1", "t"]);
+    assert_eq!(same.status.code(), Some(0));
+    assert!(ok(&store, &["stats"]).contains("hash     blake3"));
+
+    // The wrong passphrase signs nothing.
+    let wrong = merkletrap_with(&store, &["sign"], "not the passphrase");
+    assert!(!wrong.status.success());
+    assert!(ok(&store, &["targets"]).contains("signed never"));
 
     ok(&store, &["sign"]);
     let verified = ok(&store, &["verify", "--expect-key", &fingerprint]);
@@ -282,6 +312,78 @@ fn remote_scan_over_ssh() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("unreadable as the ssh user"), "{stderr}");
     }
+}
+
+/// A key kept out of the store: checkpoints are exported, signed elsewhere
+/// (here with the same library pqp uses) and the signatures imported.
+#[test]
+fn offline_checkpoint_and_key_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("a"), b"one").unwrap();
+    let data_arg = data.to_str().unwrap();
+    let secret = dir.path().join("secret.asc");
+    let out = dir.path().join("out");
+
+    ok(&store, &["init", "--no-key"]);
+    let key = ok(
+        &store,
+        &["key", "generate", "--secret-out", secret.to_str().unwrap()],
+    );
+    assert!(key.contains("secret key  not in the store"), "{key}");
+    ok(&store, &["scan", data_arg, "--name", "t"]);
+    // Nothing to sign with in the store.
+    assert!(!merkletrap(&store, &["sign"]).status.success());
+
+    ok(
+        &store,
+        &["checkpoint", "export", "t", out.to_str().unwrap()],
+    );
+    let record = fs::read(out.join("record-0.bin")).unwrap();
+    let secret_key = mt_sign::SecretKey::parse(&fs::read(&secret).unwrap()).unwrap();
+    let signature = secret_key.sign(Some("secret"), &record).unwrap();
+    let public = mt_sign::PublicKey::parse(&fs::read(out.join("key.asc")).unwrap()).unwrap();
+    assert!(public.verify(&signature, &record).is_ok());
+    let sig_file = out.join("record-0.sig");
+    fs::write(&sig_file, &signature).unwrap();
+    ok(
+        &store,
+        &["checkpoint", "import", "t", "0", sig_file.to_str().unwrap()],
+    );
+    let fingerprint = public.fingerprint();
+    let verified = ok(&store, &["verify", "--expect-key", &fingerprint]);
+    assert!(
+        verified.contains("t: ok, 1 record, signed up to record 0"),
+        "{verified}"
+    );
+
+    // A signature of another record is refused.
+    fs::write(data.join("a"), b"two").unwrap();
+    ok(&store, &["scan", data_arg, "--name", "t"]);
+    assert!(
+        !merkletrap(
+            &store,
+            &["checkpoint", "import", "t", "1", sig_file.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+
+    // Another store takes the public key, as one made by pqp.
+    let other = dir.path().join("other");
+    ok(&other, &["init", "--no-key"]);
+    ok(
+        &other,
+        &["key", "import", out.join("key.asc").to_str().unwrap()],
+    );
+    let shown = ok(&other, &["key", "show"]);
+    assert!(
+        shown.contains(&format!("fingerprint {fingerprint}")),
+        "{shown}"
+    );
+    assert!(shown.contains("secret key  not in the store"), "{shown}");
 }
 
 #[test]
