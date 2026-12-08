@@ -1,5 +1,7 @@
 # merkleTrap
 
+[![CI](https://github.com/flareita/merkleTrap/actions/workflows/ci.yml/badge.svg)](https://github.com/flareita/merkleTrap/actions/workflows/ci.yml)
+
 Filesystem integrity monitoring with Merkle trees and post-quantum signed roots.
 
 Each scan of a directory or of a whole filesystem becomes a Merkle tree of
