@@ -244,15 +244,15 @@ imported back.
 
 ```sh
 # once, on the signing machine
-pqp --quick-generate-key 'merkleTrap <me@example.com>'
-pqp -a --export me@example.com -o monitor.asc
+pqp --quick-generate-key 'flare'
+pqp -a --export flare -o monitor.asc
 # once, on the monitoring side
 merkletrap init --no-key
 merkletrap key import monitor.asc
 
 # for each checkpoint
 merkletrap checkpoint export web1:/etc out/          # out/record-N.bin, out/key.asc
-pqp -b -u me@example.com -o out/record-N.sig out/record-N.bin
+pqp -b -u flare -o out/record-N.sig out/record-N.bin
 merkletrap checkpoint import web1:/etc N out/record-N.sig
 ```
 
