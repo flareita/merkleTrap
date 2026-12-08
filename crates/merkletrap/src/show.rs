@@ -106,6 +106,11 @@ pub fn type_suffix(entry: &Entry) -> &'static str {
     }
 }
 
+/// A count with its noun: 1 file, 2 files.
+pub fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;

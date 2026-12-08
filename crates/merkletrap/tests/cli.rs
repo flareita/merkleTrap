@@ -50,9 +50,12 @@ fn scan_sign_verify() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(data.join("a"), b"ONE").unwrap();
     fs::remove_file(data.join("sub/b")).unwrap();
-    let scan = ok(&store, &["scan", data_arg, "--name", "t"]);
+    let scan = ok(&store, &["scan", data_arg, "--name", "t", "--show"]);
     // a, sub/b, and sub itself (its mtime changes when b goes).
-    assert!(scan.contains("changes  3"), "{scan}");
+    assert!(scan.contains("changes  3\n"), "{scan}");
+    assert!(scan.contains("content  1 file, 1 dir,"), "{scan}");
+    assert!(scan.contains("M a  content:"), "{scan}");
+    assert!(scan.contains("D sub/b"), "{scan}");
 
     // Options are fixed by the first scan.
     assert!(

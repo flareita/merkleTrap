@@ -17,7 +17,7 @@ use mt_engine::{TreeReader, TreeWriter, diff};
 use mt_roots::{Head, Registry};
 use mt_sign::{PublicKey, SecretKey, Suite};
 
-use crate::show::{describe, field_changes, format_time, human_bytes, print_change};
+use crate::show::{describe, field_changes, format_time, human_bytes, plural, print_change};
 use crate::{CheckpointCommand, Cli, Command, KeyCommand, OptionArgs, PassphraseArgs};
 
 /// ~/.merkletrap, the store used when none is given.
@@ -55,6 +55,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             path: target,
             name,
             full,
+            show,
             options,
             ssh,
             remote_bin,
@@ -66,6 +67,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 &target,
                 name,
                 full,
+                show,
                 &options,
                 &remote,
             )?
@@ -527,6 +529,7 @@ fn scan(
     given: &str,
     name: Option<String>,
     full: bool,
+    show: bool,
     args: &OptionArgs,
     remote: &Remote,
 ) -> Result<()> {
@@ -643,44 +646,60 @@ fn scan(
     println!("record   {} ({})", record.seq, record_hash);
     println!("tree     {}", tree.hash);
     println!(
-        "content  {} files, {} dirs, {}",
-        tree.agg.files,
-        tree.agg.dirs,
+        "content  {}, {}, {}",
+        plural(tree.agg.files, "file", "files"),
+        plural(tree.agg.dirs, "dir", "dirs"),
         human_bytes(tree.agg.bytes)
     );
+    let mut changes = 0;
     match &head {
         None => println!("changes  first scan"),
         Some(head) => {
-            let changes = count_changes(store, &head.record.tree, &tree.hash)?;
+            changes = count_changes(store, &head.record.tree, &tree.hash)?;
             if changes == 0 {
                 println!("changes  none");
+            } else if show {
+                println!("changes  {changes}");
             } else {
                 println!("changes  {changes}, see: merkletrap changes {name}");
             }
         }
     }
     println!(
-        "hashed   {} files, {}",
-        count(&stats.hashed_files),
+        "hashed   {}, {}",
+        plural(count(&stats.hashed_files), "file", "files"),
         human_bytes(count(&stats.hashed_bytes))
     );
     if base.is_some() {
         println!(
-            "reused   {} file hashes, {} unchanged dirs",
-            count(&stats.reused_files),
-            count(&stats.unchanged_dirs)
+            "reused   {}, {}",
+            plural(count(&stats.reused_files), "file hash", "file hashes"),
+            plural(
+                count(&stats.unchanged_dirs),
+                "unchanged dir",
+                "unchanged dirs"
+            )
         );
     }
     let errors = count(&stats.errors);
     if errors > 0 {
-        println!("errors   {errors} entries recorded as unreadable");
+        println!(
+            "errors   {} recorded as unreadable",
+            plural(errors, "entry", "entries")
+        );
     }
     println!(
-        "stored   {} new objects, {}",
-        committed.objects,
+        "stored   {}, {}",
+        plural(committed.objects as u64, "new object", "new objects"),
         human_bytes(committed.bytes)
     );
     println!("time     {:.2}s", elapsed.as_secs_f64());
+    if let Some(head) = head.filter(|_| show && changes > 0) {
+        println!();
+        diff(store, &head.record.tree, &tree.hash, &mut |change| {
+            print_change(&change)
+        })?;
+    }
     if let Some(warning) = agent_warning {
         eprintln!("merkletrap: warning: {warning}");
     }
@@ -753,7 +772,7 @@ fn log(store: &Store, target: &str) -> Result<()> {
             None => "first scan".to_owned(),
             Some(prev) => match count_changes(store, &prev.record.tree, &record.tree)? {
                 0 => "no changes".to_owned(),
-                n => format!("{n} changes"),
+                n => plural(n, "change", "changes"),
             },
         };
         // The agent where it appears or changes.
@@ -893,7 +912,10 @@ fn history(store: &Store, target: &str, path: &str) -> Result<()> {
         previous = Some(entry);
     }
     if shown == 1 {
-        println!("no changes in {} records", chain.len());
+        println!(
+            "no changes in {}",
+            plural(chain.len() as u64, "record", "records")
+        );
     }
     Ok(())
 }
@@ -987,17 +1009,22 @@ fn verify(store: &Store, targets: &[String], expected: Option<&str>) -> Result<E
     for name in all_or_given(&registry, targets)? {
         let report = registry.verify(&name, expected)?;
         let signed = match report.last_signed() {
-            Some(seq) => format!(
-                "signed up to record {seq}, {} after it not signed",
-                report.unsigned()
-            ),
+            Some(seq) => match report.unsigned() {
+                0 => format!("signed up to record {seq}"),
+                n => format!(
+                    "signed up to record {seq}, {} after it",
+                    plural(n, "unsigned record", "unsigned records")
+                ),
+            },
             None => "never signed".to_owned(),
         };
         if report.problems.is_empty() {
-            println!("{name}: ok, {} records, {signed}", report.records);
+            let records = plural(report.records, "record", "records");
+            println!("{name}: ok, {records}, {signed}");
         } else {
             good = false;
-            println!("{name}: FAILED, {} records, {signed}", report.records);
+            let records = plural(report.records, "record", "records");
+            println!("{name}: FAILED, {records}, {signed}");
             for problem in &report.problems {
                 println!("  {problem}");
             }

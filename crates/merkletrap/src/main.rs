@@ -92,6 +92,9 @@ pub enum Command {
     /// disk offline, mounted read-only on another machine.
     Scan {
         path: String,
+        /// Also list the changes, as `changes` does.
+        #[arg(long)]
+        show: bool,
         /// Target name. Default: HOST:PATH.
         #[arg(long, help_heading = "Advanced")]
         name: Option<String>,

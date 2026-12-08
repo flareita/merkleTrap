@@ -35,7 +35,7 @@ cp target/release/merkletrap /usr/local/bin/
 merkletrap init            # store in ~/.merkletrap and its signing key
 merkletrap scan /etc       # first scan of a target
 # later
-merkletrap scan /etc       # prints the number of changes
+merkletrap scan /etc       # prints the number of changes, --show lists them
 merkletrap changes         # what the last scan of each target changed
 merkletrap sign            # sign the last record of every target
 merkletrap verify          # check every chain and signature
