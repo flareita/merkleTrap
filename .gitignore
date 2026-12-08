@@ -1,4 +1,5 @@
 /target
+/dist
 
 # Documentation is kept local, except these
 *.md
