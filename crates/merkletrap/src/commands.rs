@@ -3,6 +3,7 @@
 
 //! The commands.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,11 +14,14 @@ use mt_cas::{Mode, Store};
 use mt_core::{
     AgentId, Entry, EntryKind, Hash, HashAlgo, Object, RootRecord, ScanMode, ScanOptions,
 };
-use mt_engine::{TreeReader, TreeWriter, diff};
+use mt_engine::{Change, TreeReader, TreeWriter, diff};
 use mt_roots::{Head, Registry};
 use mt_sign::{PublicKey, SecretKey, Suite};
 
-use crate::show::{describe, field_changes, format_time, human_bytes, plural, print_change};
+use crate::show::{
+    describe, field_changes, format_time, human_bytes, is_dir_times_only, parents_of_changes,
+    plural, print_changes,
+};
 use crate::{CheckpointCommand, Cli, Command, KeyCommand, OptionArgs, PassphraseArgs};
 
 /// ~/.merkletrap, the store used when none is given.
@@ -78,7 +82,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
             Some(target) => log(&open(Mode::Read)?, &target)?,
             None => log_all(&open(Mode::Read)?)?,
         },
-        Command::Changes { target, seq } => {
+        Command::Changes { target, seq, full } => {
             let store = open(Mode::Read)?;
             return match target {
                 Some(target) => {
@@ -87,12 +91,12 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                         && is_hash_prefix(&target)
                         && target_name(&registry, &target).is_err()
                     {
-                        changes_of_hash(&store, &target)
+                        changes_of_hash(&store, &target, full)
                     } else {
-                        changes(&store, &target, seq)
+                        changes(&store, &target, seq, full)
                     }
                 }
-                None => all_changes(&store),
+                None => all_changes(&store, full),
             };
         }
         Command::History { target, path } => history(&open(Mode::Read)?, &target, &path)?,
@@ -107,17 +111,14 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         } => return verify(&open(Mode::Read)?, &targets, expect_key.as_deref()),
         Command::Checkpoint(command) => checkpoint(path, command)?,
         Command::Ls { tree, path: inside } => ls(&open(Mode::Read)?, &tree, inside.as_deref())?,
-        Command::Diff { old, new } => {
+        Command::Diff { old, new, full } => {
             let store = open(Mode::Read)?;
             let registry = Registry::new(&store);
             let old = resolve_tree(&registry, &old)?;
             let new = resolve_tree(&registry, &new)?;
-            let mut count = 0usize;
-            diff(&store, &old, &new, &mut |change| {
-                count += 1;
-                print_change(&change);
-            })?;
-            return Ok(if count == 0 {
+            let changes = list_changes(&store, &old, &new, full)?;
+            print_changes(&changes);
+            return Ok(if changes.is_empty() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -291,12 +292,25 @@ fn resolve_tree(registry: &Registry<'_>, given: &str) -> Result<Hash> {
         .tree)
 }
 
-fn count_changes(store: &Store, old: &Hash, new: &Hash) -> Result<u64> {
-    let mut count = 0;
+/// The changes from one tree to another. Unless full, without the mtime or
+/// size of a directory when a change of one of its entries explains them.
+fn list_changes(store: &Store, old: &Hash, new: &Hash, full: bool) -> Result<Vec<Change>> {
+    let mut changes = Vec::new();
     if old != new {
-        diff(store, old, new, &mut |_| count += 1)?;
+        diff(store, old, new, &mut |change| changes.push(change))?;
     }
-    Ok(count)
+    if !full {
+        let explained: HashSet<Vec<u8>> = parents_of_changes(&changes)
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect();
+        changes.retain(|change| !(is_dir_times_only(change) && explained.contains(change.path())));
+    }
+    Ok(changes)
+}
+
+fn count_changes(store: &Store, old: &Hash, new: &Hash) -> Result<u64> {
+    Ok(list_changes(store, old, new, false)?.len() as u64)
 }
 
 fn read_passphrase(args: &PassphraseArgs, prompt: &str) -> Result<String> {
@@ -664,17 +678,17 @@ fn scan(
         plural(tree.agg.dirs, "dir", "dirs"),
         human_bytes(tree.agg.bytes)
     );
-    let mut changes = 0;
+    let mut changes = Vec::new();
     match &head {
         None => println!("changes  first scan"),
         Some(head) => {
-            changes = count_changes(store, &head.record.tree, &tree.hash)?;
-            if changes == 0 {
+            changes = list_changes(store, &head.record.tree, &tree.hash, false)?;
+            if changes.is_empty() {
                 println!("changes  none");
             } else if show {
-                println!("changes  {changes}");
+                println!("changes  {}", changes.len());
             } else {
-                println!("changes  {changes}, see: merkletrap changes {name}");
+                println!("changes  {}, see: merkletrap changes {name}", changes.len());
             }
         }
     }
@@ -707,11 +721,9 @@ fn scan(
         human_bytes(committed.bytes)
     );
     println!("time     {:.2}s", elapsed.as_secs_f64());
-    if let Some(head) = head.filter(|_| show && changes > 0) {
+    if show && !changes.is_empty() {
         println!();
-        diff(store, &head.record.tree, &tree.hash, &mut |change| {
-            print_change(&change)
-        })?;
+        print_changes(&changes);
     }
     if let Some(warning) = agent_warning {
         eprintln!("merkletrap: warning: {warning}");
@@ -847,7 +859,7 @@ fn log(store: &Store, target: &str) -> Result<()> {
     Ok(())
 }
 
-fn changes(store: &Store, target: &str, seq: Option<u64>) -> Result<ExitCode> {
+fn changes(store: &Store, target: &str, seq: Option<u64>, full: bool) -> Result<ExitCode> {
     let registry = Registry::new(store);
     let (name, chain) = chain(&registry, target)?;
     let seq = seq.unwrap_or(chain.len() as u64 - 1);
@@ -862,11 +874,9 @@ fn changes(store: &Store, target: &str, seq: Option<u64>) -> Result<ExitCode> {
         println!("first scan: nothing to compare with");
         return Ok(ExitCode::SUCCESS);
     };
-    let mut count = 0usize;
-    diff(store, &prev.record.tree, &head.record.tree, &mut |change| {
-        count += 1;
-        print_change(&change);
-    })?;
+    let changes = list_changes(store, &prev.record.tree, &head.record.tree, full)?;
+    print_changes(&changes);
+    let count = changes.len();
     if count == 0 {
         println!("no changes since record {}", seq - 1);
     }
@@ -884,7 +894,7 @@ fn is_hash_prefix(given: &str) -> bool {
 
 /// The changes of the records with this record hash, or that bring a tree
 /// with this hash (a tree can come back, as after a revert).
-fn changes_of_hash(store: &Store, prefix: &str) -> Result<ExitCode> {
+fn changes_of_hash(store: &Store, prefix: &str, full: bool) -> Result<ExitCode> {
     let prefix = prefix.to_ascii_lowercase();
     let registry = Registry::new(store);
     let mut found = Vec::new();
@@ -906,7 +916,7 @@ fn changes_of_hash(store: &Store, prefix: &str) -> Result<ExitCode> {
         if i > 0 {
             println!();
         }
-        if changes(store, name, Some(*seq))? != ExitCode::SUCCESS {
+        if changes(store, name, Some(*seq), full)? != ExitCode::SUCCESS {
             code = ExitCode::from(1);
         }
     }
@@ -914,14 +924,14 @@ fn changes_of_hash(store: &Store, prefix: &str) -> Result<ExitCode> {
 }
 
 /// The changes of the last record of every target.
-fn all_changes(store: &Store) -> Result<ExitCode> {
+fn all_changes(store: &Store, full: bool) -> Result<ExitCode> {
     let names = targets_with_records(&Registry::new(store))?;
     let mut code = ExitCode::SUCCESS;
     for (i, name) in names.iter().enumerate() {
         if i > 0 {
             println!();
         }
-        if changes(store, name, None)? != ExitCode::SUCCESS {
+        if changes(store, name, None, full)? != ExitCode::SUCCESS {
             code = ExitCode::from(1);
         }
     }
@@ -1030,8 +1040,12 @@ fn sign(
         let last_signed = signed.last().and_then(|seq| chain.get(*seq as usize));
         let since = match last_signed {
             Some(prev) => format!(
-                "{} changes since signed record {}",
-                count_changes(store, &prev.record.tree, &head.record.tree)?,
+                "{} since signed record {}",
+                plural(
+                    count_changes(store, &prev.record.tree, &head.record.tree)?,
+                    "change",
+                    "changes"
+                ),
                 prev.record.seq
             ),
             None => "first signature".to_owned(),

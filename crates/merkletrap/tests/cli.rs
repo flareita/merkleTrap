@@ -51,8 +51,9 @@ fn scan_sign_verify() {
     fs::write(data.join("a"), b"ONE").unwrap();
     fs::remove_file(data.join("sub/b")).unwrap();
     let scan = ok(&store, &["scan", data_arg, "--name", "t", "--show"]);
-    // a, sub/b, and sub itself (its mtime changes when b goes).
-    assert!(scan.contains("changes  3\n"), "{scan}");
+    // a and sub/b. The mtime of sub, changed when b went, is explained by it.
+    assert!(scan.contains("changes  2\n"), "{scan}");
+    assert!(!scan.contains("[dir] sub"), "{scan}");
     assert!(scan.contains("content  1 file, 1 dir,"), "{scan}");
     assert!(scan.contains("M a  content:"), "{scan}");
     assert!(scan.contains("D sub/b"), "{scan}");
@@ -249,4 +250,23 @@ fn default_store_in_home() {
         stdout.contains(&format!("export MERKLETRAP_STORE='{}'", other.display())),
         "{stdout}"
     );
+}
+
+#[test]
+fn directory_with_nothing_changed_inside() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let data = dir.path().join("data");
+    fs::create_dir_all(data.join("sub")).unwrap();
+    let data_arg = data.to_str().unwrap();
+    ok(&store, &["init", "--no-key"]);
+    ok(&store, &["scan", data_arg, "--name", "t"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // Something comes and goes: only the mtime of sub is left.
+    fs::write(data.join("sub/tmp"), b"x").unwrap();
+    fs::remove_file(data.join("sub/tmp")).unwrap();
+    let scan = ok(&store, &["scan", data_arg, "--name", "t", "--show"]);
+    assert!(scan.contains("changes  1\n"), "{scan}");
+    assert!(scan.contains("M [dir] sub  "), "{scan}");
+    assert!(scan.contains("nothing inside changed"), "{scan}");
 }

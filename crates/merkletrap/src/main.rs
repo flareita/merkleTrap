@@ -142,6 +142,10 @@ pub enum Command {
         target: Option<String>,
         #[arg(requires = "target")]
         seq: Option<u64>,
+        /// Also list directories whose mtime or size changed because of
+        /// the changes listed inside them.
+        #[arg(long)]
+        full: bool,
     },
     /// Show every change of one path across the records of a target.
     History {
@@ -175,7 +179,14 @@ pub enum Command {
         path: Option<String>,
     },
     /// Show what changed from one tree to another (hash, TARGET or TARGET@SEQ).
-    Diff { old: String, new: String },
+    Diff {
+        old: String,
+        new: String,
+        /// Also list directories whose mtime or size changed because of
+        /// the changes listed inside them.
+        #[arg(long)]
+        full: bool,
+    },
     /// Store statistics.
     Stats,
 }

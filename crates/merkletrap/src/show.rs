@@ -3,6 +3,8 @@
 
 //! Text output.
 
+use std::collections::HashSet;
+
 use mt_core::{Entry, EntryKind, Meta};
 use mt_engine::Change;
 
@@ -80,6 +82,38 @@ pub fn field_changes(old: &Entry, new: &Entry) -> Vec<String> {
     field("xattrs", opt(a.xattrs), opt(b.xattrs));
     field("streams", opt(a.streams), opt(b.streams));
     out
+}
+
+/// A directory whose mtime or size changed and nothing else: the mark of
+/// entries added, removed or renamed in it.
+pub fn is_dir_times_only(change: &Change) -> bool {
+    matches!(change, Change::Modified { old, new, .. }
+        if matches!(new.kind, EntryKind::Dir { .. }) && old.meta == new.meta)
+}
+
+/// The directories with a change of one of their own entries.
+pub fn parents_of_changes(changes: &[Change]) -> HashSet<&[u8]> {
+    changes
+        .iter()
+        .map(|change| {
+            let path = change.path();
+            path.iter()
+                .rposition(|&b| b == b'/')
+                .map_or(&path[..0], |slash| &path[..slash])
+        })
+        .collect()
+}
+
+/// Print changes. A directory whose mtime or size changed with no change
+/// inside it is marked: something came and went between the two scans.
+pub fn print_changes(changes: &[Change]) {
+    let parents = parents_of_changes(changes);
+    for change in changes {
+        print_change(change);
+        if is_dir_times_only(change) && !parents.contains(change.path()) {
+            println!("    nothing inside changed: entries came and went, or were renamed");
+        }
+    }
 }
 
 pub fn print_change(change: &Change) {

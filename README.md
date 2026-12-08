@@ -52,6 +52,9 @@ merkletrap verify          # check every chain and signature
   takes `~/.merkletrap` and does not ask.
 * `scan web1:/etc` scans a Linux server over ssh, see below.
 * `changes` exits with 1 when something changed, for scripts and cron.
+* A directory whose mtime changed only because of the changes listed inside
+  it is not listed (`--full` lists it). When nothing inside it changed, it is
+  listed and marked: entries came and went between the two scans.
 * A target is named `HOST:PATH`. On the command line the path alone, such as
   `/etc`, is enough when one host has it.
 
