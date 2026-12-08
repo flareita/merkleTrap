@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -16,6 +17,7 @@ use mt_core::{
 };
 use mt_engine::{Change, TreeReader, TreeWriter, diff};
 use mt_roots::{Head, Registry};
+use mt_scan::Stats;
 use mt_sign::{PublicKey, SecretKey, Suite};
 
 use crate::show::{
@@ -611,7 +613,15 @@ fn scan(
                 one_file_system: !options.cross_fs,
                 exclude,
             };
-            let output = mt_scan::scan_path(root, scan_options, &writer, base.as_ref())?;
+            let source = mt_scan::LocalSource::new(root, scan_options, store.algo())?;
+            let output = with_progress(|stats| {
+                Ok(mt_scan::scan_counting(
+                    &source,
+                    &writer,
+                    base.as_ref(),
+                    stats,
+                )?)
+            })?;
             (output, host_name(), None)
         }
         Location::Remote { login, path, .. } => {
@@ -628,7 +638,14 @@ fn scan(
                 exclude: options.exclude.clone(),
             };
             let source = mt_scan::RemoteSource::spawn(remote.command(login)?, &request, &hints)?;
-            let output = mt_scan::scan(&source, &writer, base.as_ref())?;
+            let output = with_progress(|stats| {
+                Ok(mt_scan::scan_counting(
+                    &source,
+                    &writer,
+                    base.as_ref(),
+                    stats,
+                )?)
+            })?;
             let host: String = source.host().chars().take(255).collect();
             let agent = source.agent().clone();
             source.finish()?;
@@ -729,6 +746,49 @@ fn scan(
         eprintln!("merkletrap: warning: {warning}");
     }
     Ok(())
+}
+
+/// Run a scan with a line on stderr that counts what it has seen, on a
+/// terminal only. The line appears with the first entry: until then ssh may
+/// be asking for a password on the same terminal.
+fn with_progress<T>(scan: impl FnOnce(Arc<Stats>) -> Result<T>) -> Result<T> {
+    use std::io::IsTerminal;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+    let stats = Arc::new(Stats::default());
+    if !std::io::stderr().is_terminal() {
+        return scan(stats);
+    }
+    let (done, wait) = channel::<()>();
+    std::thread::scope(|scope| {
+        let counts = Arc::clone(&stats);
+        scope.spawn(move || {
+            let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+            let mut shown = false;
+            for spin in ['|', '/', '-', '\\'].into_iter().cycle() {
+                if wait.recv_timeout(Duration::from_millis(200)) != Err(RecvTimeoutError::Timeout) {
+                    break;
+                }
+                let entries = count(&counts.entries);
+                if entries == 0 {
+                    continue;
+                }
+                shown = true;
+                eprint!(
+                    "\r{spin} {}, {} hashed, {}\x1b[K",
+                    plural(entries, "entry", "entries"),
+                    plural(count(&counts.hashed_files), "file", "files"),
+                    human_bytes(count(&counts.hashed_bytes))
+                );
+            }
+            if shown {
+                eprint!("\r\x1b[K");
+            }
+        });
+        let result = scan(stats);
+        drop(done);
+        result
+    })
 }
 
 /// Version and the start of the binary hash.

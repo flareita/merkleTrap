@@ -100,6 +100,17 @@ merkletrap scan /etc --full             # read every file again
 * The store itself is never scanned. Kernel filesystems (`/proc`, `/sys`,
   cgroup and the like) are never entered, even with `--cross-fs`.
 
+## Several machines
+
+One store holds them all, each machine with its own `HOST:PATH` targets.
+
+* Linux servers are scanned from one machine over ssh, see below.
+* Other machines scan locally to the same store on an external drive,
+  `MERKLETRAP_STORE` pointing to wherever each one mounts it.
+* Sign only on the machine you trust most, or keep the key out of the store
+  ([offline signing](#offline-signing-with-pqp)): a drive that travels should
+  not carry the secret key to every machine.
+
 ## Remote scans of Linux servers
 
 ```sh

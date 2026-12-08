@@ -26,6 +26,7 @@ mod wire;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -86,7 +87,7 @@ pub struct Output {
     pub shadow: Hash,
     /// When this scan started, by the clock of the scanned host.
     pub started: i64,
-    pub stats: Stats,
+    pub stats: Arc<Stats>,
 }
 
 /// A ctime within this margin before the previous scan started may hide a
@@ -103,12 +104,23 @@ pub(crate) fn now_nanos() -> i64 {
 /// Scan the tree of `source`, starting from `base` if given. Objects go to
 /// `writer`; nothing is visible in the store until the writer is committed.
 pub fn scan(source: &dyn Source, writer: &TreeWriter<'_>, base: Option<&Base>) -> Result<Output> {
+    scan_counting(source, writer, base, Arc::default())
+}
+
+/// [`scan`], counting in `stats`, which another thread can read meanwhile
+/// to show progress.
+pub fn scan_counting(
+    source: &dyn Source,
+    writer: &TreeWriter<'_>,
+    base: Option<&Base>,
+    stats: Arc<Stats>,
+) -> Result<Output> {
     let scan = Scan {
         source,
         writer,
         reader: TreeReader::new(writer.store()),
         settled_before: base.map(|base| base.started.saturating_sub(SETTLE_NANOS)),
-        stats: Stats::default(),
+        stats,
     };
     let old = base.map(|base| OldDir {
         tree: base.tree,
@@ -145,7 +157,7 @@ pub fn hints(writer: &TreeWriter<'_>, base: &Base) -> Result<Vec<(Vec<u8>, Hints
         writer,
         reader: TreeReader::new(writer.store()),
         settled_before: Some(base.started.saturating_sub(SETTLE_NANOS)),
-        stats: Stats::default(),
+        stats: Arc::default(),
     };
     let root = OldDir {
         tree: base.tree,
@@ -181,7 +193,7 @@ struct Scan<'a, 'w, 's> {
     reader: TreeReader<'s>,
     /// Stamps with a ctime before this are trusted.
     settled_before: Option<i64>,
-    stats: Stats,
+    stats: Arc<Stats>,
 }
 
 /// A directory as the previous scan saw it.
