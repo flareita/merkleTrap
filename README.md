@@ -274,8 +274,8 @@ The store is plaintext: it holds the names, metadata and hashes of every file
 scanned. Keep it on an encrypted external drive with a native filesystem.
 
 * **macOS**: encrypted dmg or a volume made with [ykVera](https://github.com/flareita/ykVera),
-  unlocked with a YubiKey. ykVera does not support Linux yet.
-* **Linux**: LUKS.
+  unlocked with a YubiKey.
+* **Linux**: LUKS. A beta of ykVera for Linux is now available.
 
 ```sh
 cryptsetup luksFormat /dev/sdX1
