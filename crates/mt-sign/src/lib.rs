@@ -265,8 +265,7 @@ impl PublicKey {
         if created < self.cert.primary_key.created_at().as_secs() {
             return bad("older than the key");
         }
-        if let Some(duration) = sig.signature_expiration_time().map(|d| d.as_secs())
-            && duration > 0
+        if let Some(duration) = sig.signature_expiration_time().and_then(|d| d.as_secs())
             && created.saturating_add(duration) <= now
         {
             return bad("expired");
@@ -282,8 +281,7 @@ impl PublicKey {
         }
         let expiry = direct
             .key_expiration_time()
-            .map(|d| d.as_secs())
-            .filter(|secs| *secs > 0)
+            .and_then(|d| d.as_secs())
             .map(|secs| {
                 self.cert
                     .primary_key
