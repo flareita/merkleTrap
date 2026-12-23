@@ -18,7 +18,6 @@ use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::packet::{Signature, SignatureType, SignatureVersion};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, KeyVersion, Password, SigningKey};
-use rand::rngs::OsRng;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -316,7 +315,7 @@ impl SecretKey {
             .preferred_hash_algorithms(smallvec::smallvec![suite.hash()])
             .build()
             .map_err(|e| Error::Policy(format!("key parameters: {e}")))?;
-        let key = params.generate(OsRng)?;
+        let key = params.generate(&mut rand::rng())?;
         let key = Self { key };
         PublicKey::checked(key.key.to_public_key())?;
         Ok(key)
@@ -364,12 +363,17 @@ impl SecretKey {
     pub fn sign(&self, passphrase: Option<&str>, data: &[u8]) -> Result<Vec<u8>> {
         let password = passphrase.map_or_else(Password::empty, Password::from);
         let key = &self.key.primary_key;
-        let signature =
-            DetachedSignature::sign_binary_data(OsRng, key, &password, key.hash_alg(), data)
-                .map_err(|e| match self.check_passphrase(passphrase) {
-                    Err(error) => error,
-                    Ok(()) => Error::Sign(e.to_string()),
-                })?;
+        let signature = DetachedSignature::sign_binary_data(
+            &mut rand::rng(),
+            key,
+            &password,
+            key.hash_alg(),
+            data,
+        )
+        .map_err(|e| match self.check_passphrase(passphrase) {
+            Err(error) => error,
+            Ok(()) => Error::Sign(e.to_string()),
+        })?;
         let mut out = Vec::new();
         signature.to_writer(&mut out)?;
         Ok(out)

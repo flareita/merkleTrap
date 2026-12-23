@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 rust-version = "1.89"
 license = "FSL-1.1-ALv2"
@@ -16,7 +16,7 @@ mt-scan = { path = "crates/mt-scan" }
 mt-roots = { path = "crates/mt-roots" }
 mt-sign = { path = "crates/mt-sign" }
 # Same version as pqp; update both together.
-pgp = { version = "=0.22.1", default-features = false, features = ["pqc"] }
+pgp = { version = "=0.23.0", default-features = false, features = ["pqc"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
