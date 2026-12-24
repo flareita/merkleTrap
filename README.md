@@ -26,13 +26,25 @@ The format of the store and of the agent protocol is in [FORMAT.md](FORMAT.md).
 
 ## Install
 
-Binaries for macOS (Apple Silicon, Intel) and Linux (x86-64, arm64, static)
-are on the [releases page](https://github.com/flareita/merkleTrap/releases),
-with `SHA256SUMS`:
+On Linux and macOS one line installs or updates it:
+
+```sh
+curl -fsSL https://merkletrap.flare.it/install.sh | sh
+```
+
+It checks the SHA-256 of the archive and puts `merkletrap` in `~/.local/bin`.
+With `| sudo sh` it goes to `/usr/local/bin`, where the agent of a server runs.
+The script is readable at <https://merkletrap.flare.it/install.sh>.
+
+By hand, take the archive for macOS (Apple Silicon, Intel) or Linux (x86-64,
+arm64, static) from the
+[releases page](https://github.com/flareita/merkleTrap/releases) with its
+`SHA256SUMS`:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing    # macOS: shasum -a 256 -c ...
-cp merkletrap /usr/local/bin/
+7z x merkletrap-1.0.2-linux-intel.7z
+cp merkletrap-1.0.2-linux-intel/merkletrap /usr/local/bin/
 ```
 
 * macOS blocks a binary downloaded with a browser, as it is not notarized by
