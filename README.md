@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" width="112" height="112" alt="The logo of merkleTrap">
+</p>
+
 # merkleTrap
 
 [![CI](https://github.com/flareita/merkleTrap/actions/workflows/ci.yml/badge.svg)](https://github.com/flareita/merkleTrap/actions/workflows/ci.yml)
